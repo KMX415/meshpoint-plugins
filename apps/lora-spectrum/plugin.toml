@@ -1,0 +1,21 @@
+name = "lora-spectrum"
+version = "0.1.0"
+meshpoint_api = 1
+provides = ["service", "routes", "hook"]
+locked = false
+
+[deps]
+executables = ["rtl_power"]
+apt = ["rtl-sdr"]
+
+[frontend]
+scripts = ["frontend/lora_spectrum_panel.js"]
+styles = ["frontend/lora_spectrum_panel.css"]
+
+[hook]
+host = "rtlsdr"
+
+[meta]
+description = "Experimental wideband LoRa spectrum sweep for the configured region: waterfall, burst detection, and a history of active frequencies via rtl_power"
+homepage = "https://github.com/KMX415/meshpoint-plugins"
+author = "recidivist (parheliatech)"
