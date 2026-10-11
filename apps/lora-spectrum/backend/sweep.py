@@ -18,6 +18,7 @@ from statistics import median
 
 FLOOR_DB = -120.0
 MIN_COVERAGE = 0.5
+_PROFILE_MARGIN_BINS = 6
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,11 @@ class Emission:
     peak_db: float
     snr_db: float
     new: bool
+    centroid_hz: float = 0.0
+    profile: tuple = ()          # excess dB over baseline, a few bins either side of the span
+    profile_lo_hz: float = 0.0   # frequency of profile[0]
+    mid_hz: float = 0.0          # midpoint of the -10 dB (from peak) edges; 0.0 when not measurable
+    core_width_hz: float = 0.0   # distance between those edges
 
 
 def parse_rtl_power_line(line: str):
@@ -177,7 +183,15 @@ class BurstDetector:
             window = range(start, end + 1)
             lo = max(0, start - 1)
             hi = min(n, end + 2)
+            first = max(0, start - _PROFILE_MARGIN_BINS)
+            last = min(n, end + 1 + _PROFILE_MARGIN_BINS)
+            mid_hz, core_width_hz = self._edge_mid(row, base, start, end)
             found.append(Emission(
+                mid_hz=mid_hz,
+                core_width_hz=core_width_hz,
+                profile=tuple(round(row[k] - base[k], 1) for k in range(first, last)),
+                profile_lo_hz=self.band_lo_hz + first * self.bin_hz,
+                centroid_hz=self._centroid(row, base, start, end),
                 center_hz=self.band_lo_hz + (start + end + 1) / 2 * self.bin_hz,
                 width_hz=width,
                 peak_db=max(row[k] for k in window),
@@ -185,6 +199,41 @@ class BurstDetector:
                 new=not any(self._prev_active[k] for k in range(lo, hi)),
             ))
         return found
+
+
+    def _edge_mid(self, row, base, start, end, drop_db: float = 10.0):
+        """Midpoint and width of the span between its ``drop_db``-below-peak crossings.
+
+        The crossings are linearly interpolated, so this is finer than the bin grid. Strong
+        packets have skirts that widen the 10 dB-over-baseline span; the edges measured from
+        the peak ignore those. Returns ``(0.0, 0.0)`` when the span has no usable edges.
+        """
+        excess = [row[k] - base[k] for k in range(start, end + 1)]
+        level = max(excess) - drop_db
+        above = [i for i, v in enumerate(excess) if v >= level]
+        first, last = above[0], above[-1]
+
+        def crossing(i: int, step: int) -> float:
+            j = i + step
+            if not 0 <= j < len(excess) or excess[i] == excess[j]:
+                return float(i)
+            return i + step * (excess[i] - level) / (excess[i] - excess[j])
+
+        lo, hi = crossing(first, -1), crossing(last, 1)
+        centre = (lo + hi) / 2.0 + start + 0.5
+        return self.band_lo_hz + centre * self.bin_hz, (hi - lo + 1.0) * self.bin_hz
+
+    def _centroid(self, row, base, start, end) -> float:
+        """Excess-power-weighted centre of a span; finer than the bin grid."""
+        total = moment = 0.0
+        for k in range(start, end + 1):
+            weight = 10.0 ** ((row[k] - base[k]) / 10.0) - 1.0
+            if weight > 0.0:
+                total += weight
+                moment += weight * (self.band_lo_hz + (k + 0.5) * self.bin_hz)
+        if total <= 0.0:
+            return self.band_lo_hz + (start + end + 1) / 2 * self.bin_hz
+        return moment / total
 
 
 def downsample_max(row, columns: int):

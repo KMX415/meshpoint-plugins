@@ -47,6 +47,11 @@
                         <div class="panel__header">LoRa Spectrum (experimental)</div>
                         <div class="panel__body lsp-controls">
                             <div data-lsp-status>idle</div>
+                            <label class="lsn-field">Mode
+                                <select data-lsp-mode>
+                                    <option value="sweep">Sweep the whole band</option>
+                                    <option value="calibrate">Calibrate on the concentrator channel</option>
+                                </select></label>
                             <label class="lsn-field">Region
                                 <select data-lsp-region></select></label>
                             <label class="lsn-field">Sweep time (s)
@@ -74,6 +79,15 @@
                 </section>
                 <section class="lsn-section">
                     <div class="panel">
+                        <div class="panel__header">Dongle calibration</div>
+                        <div class="panel__body">
+                            <div data-lsp-cal>Waiting for decoded packets to compare against.</div>
+                            <button class="terminal-button" type="button" data-lsp-cal-reset>Reset calibration</button>
+                        </div>
+                    </div>
+                </section>
+                <section class="lsn-section">
+                    <div class="panel">
                         <div class="panel__header">Recent bursts</div>
                         <div class="panel__body"><div data-lsp-events>No activity detected yet.</div></div>
                     </div>
@@ -91,6 +105,7 @@
             this._q('[data-lsp-start]').addEventListener('click', () => this._start());
             this._q('[data-lsp-stop]').addEventListener('click', () => this._post('/stop'));
             this._q('[data-lsp-clear]').addEventListener('click', () => this._post('/clear'));
+            this._q('[data-lsp-cal-reset]').addEventListener('click', () => this._post('/calibration/reset'));
             this._canvas.addEventListener('mousemove', (ev) => this._hover(ev));
             this._canvas.addEventListener('mouseleave', () => { this._q('[data-lsp-hover]').textContent = ''; });
         }
@@ -149,6 +164,7 @@
             const num = (sel) => Number(this._q(sel).value);
             this._seq = 0;
             this._post('/start', {
+                mode: this._q('[data-lsp-mode]').value,
                 region: this._q('[data-lsp-region]').value,
                 interval_s: num('[data-lsp-interval]'),
                 gain_db: num('[data-lsp-gain]'),
@@ -159,9 +175,11 @@
         async _refreshSlow() {
             try {
                 if (!this._bandsLoaded) await this._loadBands();
-                const [status, events, history] = await Promise.all([
-                    this._get('/status'), this._get('/events?limit=25'), this._get('/history')]);
+                const [status, events, history, cal] = await Promise.all([
+                    this._get('/status'), this._get('/events?limit=25'), this._get('/history'),
+                    this._get('/calibration')]);
                 this._renderStatus(status);
+                this._renderCalibration(cal);
                 this._renderEvents(events.events);
                 this._renderHistory(history.channels);
             } catch (e) {
@@ -178,7 +196,7 @@
 
         _renderStatus(s) {
             const text = s.running
-                ? `Sweeping ${s.band.name}: ${s.sweeps} sweeps, noise floor ${s.noise_floor_db ?? '--'} dB`
+                ? `${s.mode === 'calibrate' ? 'Calibrating' : 'Sweeping'} ${s.band.name}: ${s.sweeps} sweeps, noise floor ${s.noise_floor_db ?? '--'} dB`
                 : (s.owner ? `Stopped (dongle in use by ${s.owner})` : 'Stopped');
             this._q('[data-lsp-status]').textContent = text;
             if (s.last_error) this._showError(s.last_error);
@@ -197,6 +215,27 @@
             this._q('[data-lsp-lo]').textContent = `${this._mhz(band.lo_hz)} MHz`;
             this._q('[data-lsp-mid]').textContent = `${this._mhz((band.lo_hz + band.hi_hz) / 2)}`;
             this._q('[data-lsp-hi]').textContent = `${this._mhz(band.hi_hz)} MHz`;
+        }
+
+        _renderCalibration(cal) {
+            const el = this._q('[data-lsp-cal]');
+            if (!cal.packets_settled && !cal.channel_samples) {
+                el.textContent = 'Waiting for decoded packets to compare against.';
+                return;
+            }
+            const sign = (v) => `${v > 0 ? '+' : ''}${v}`;
+            let ppm = cal.ppm === null
+                ? `Not enough samples yet (${cal.n} raw, ${cal.referenced_n || 0} referenced).`
+                : `Dongle reads ${sign(cal.ppm)} ppm (spread ${cal.spread_ppm} ppm, ${cal.n} samples, `
+                    + (cal.source === 'referenced' ? 'referenced to the concentrator).' : 'raw: includes the transmitters\' own error).');
+            if (cal.source === 'referenced' && cal.raw_ppm !== null) {
+                ppm += ` Raw, without the reference: ${sign(cal.raw_ppm)} ppm.`;
+            }
+            const rows = cal.curve.map((r) => `<tr><td>${r.rssi_from === null ? 'unknown'
+                : `${r.rssi_from} to ${r.rssi_from + 5}`}</td><td>${r.packets}</td><td>${r.seen}</td>`
+                + `<td>${Math.round(r.rate * 100)}%</td></tr>`).join('');
+            el.innerHTML = `<div>${this._esc(ppm)}</div><table class="lsp-table"><tr><th>RSSI dBm</th>`
+                + `<th>Packets</th><th>Seen by dongle</th><th>Rate</th></tr>${rows}</table>`;
         }
 
         _renderEvents(events) {

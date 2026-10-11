@@ -19,6 +19,7 @@ from .service import SpectrumService
 
 
 class StartRequest(BaseModel):
+    mode: Optional[str] = Field(default=None, pattern="^(sweep|calibrate)$")
     region: Optional[str] = None
     interval_s: Optional[float] = Field(default=None, ge=0.5, le=60)
     gain_db: Optional[float] = Field(default=None, ge=0, le=50)
@@ -72,6 +73,11 @@ async def history():
     return {"channels": _svc().history_list()}
 
 
+@router.get("/calibration")
+async def calibration():
+    return _svc().calibration()
+
+
 @router.post("/start")
 async def start(req: StartRequest = StartRequest(), _claims: SessionClaims = Depends(require_admin)):
     service = _svc()
@@ -96,3 +102,10 @@ async def clear(_claims: SessionClaims = Depends(require_admin)):
     service = _svc()
     service.clear()
     return service.status()
+
+
+@router.post("/calibration/reset")
+async def calibration_reset(_claims: SessionClaims = Depends(require_admin)):
+    service = _svc()
+    service.reset_calibration()
+    return service.calibration()

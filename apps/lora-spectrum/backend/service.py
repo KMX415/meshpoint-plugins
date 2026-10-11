@@ -11,6 +11,7 @@ Pipeline:  rtl_power -f lo:hi:bin -i interval -c 20% -  (CSV on stdout)
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
@@ -18,12 +19,14 @@ import shutil
 import signal
 import time
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
 from typing import Optional
 
 from src.audio import sdr_registry
 
 from .bands import band_for, band_list
+from .correlate import BurstObs, Correlator, PacketObs
 from .history import ChannelHistory
 from .settings import SpectrumSettings, build_settings
 from .sweep import BurstDetector, SweepAssembler, downsample_max, parse_rtl_power_line
@@ -38,11 +41,27 @@ _START_RETRIES = 3
 _DEVICE_SETTLE_SECS = 0.4
 _START_CHECK_SECS = 0.6
 _SAVE_EVERY_SECS = 30.0
+_CALIBRATION_WARMUP_SWEEPS = 3
+_MAX_PENDING_PACKETS = 500
+_CAL_LOG_MIN_GAP_SECS = 30.0
+_CAL_LOG_SUMMARY_SECS = 300.0
+_CAL_LOG_PPM_STEP = 0.5
+_MATCH_LOG_MAX_BYTES = 3_000_000
+_CAL_SPAN_HZ = 1_800_000.0      # one rtl_power hop, centred on the concentrator channel
+_CAL_MIN_SNR_DB = 25.0          # only strong bursts have trustworthy edges
+_CAL_MAX_OFFSET_FRACTION = 0.4  # burst centre must be within this fraction of the bandwidth
+_CAL_WIDTH_RATIO = (0.5, 1.3)   # -10 dB width / channel bandwidth
 _ERROR_RE = re.compile(r"failed|error|cannot|could not|invalid|no supported|usb_", re.IGNORECASE)
 
 
+def _optional_float(value) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
 class SpectrumService:
-    def __init__(self, config: dict, region: str, database_path=None) -> None:
+    def __init__(self, config: dict, region: str, database_path=None, radio=None) -> None:
         base = SpectrumSettings()
         self.default_settings = build_settings(
             base, {"region": config.get("region") or region, **{
@@ -50,9 +69,14 @@ class SpectrumService:
             }},
         )
         self.settings = self.default_settings
+        self._radio = radio          # (frequency_hz, bandwidth_hz) of the concentrator channel, or None
+        self._mode = "sweep"
+        self._active_band: Optional[dict] = None
         self._history_path: Optional[Path] = None
+        self._match_log_path: Optional[Path] = None
         if database_path:
             self._history_path = Path(database_path).resolve().parent / "lora-spectrum" / "history.json"
+            self._match_log_path = self._history_path.with_name("matches.jsonl")
         self.history = ChannelHistory()
         self._load_history()
         self._proc: Optional[asyncio.subprocess.Process] = None
@@ -69,6 +93,12 @@ class SpectrumService:
         self.events: "deque[dict]" = deque(maxlen=_MAX_EVENTS)
         self._assembler: Optional[SweepAssembler] = None
         self._detector: Optional[BurstDetector] = None
+        self.correlator = Correlator()
+        self._pending_packets: "deque[PacketObs]" = deque(maxlen=_MAX_PENDING_PACKETS)
+        self._pipeline_attached = False
+        self._cal_logged_ppm: Optional[float] = None
+        self._cal_logged_at = 0.0
+        self._cal_logged_settled = 0
 
     # -- plugin runtime lifecycle (no hardware) -------------------------------
 
@@ -79,27 +109,79 @@ class SpectrumService:
         await self.end_capture()
         self._save_history(force=True)
 
+    def attach_pipeline(self, pipeline) -> None:
+        """Listen to the concentrator's decoded packets for correlation.
+
+        The core has no way to remove a packet callback, so register once and let the callback
+        ignore packets whenever the sweep is not running.
+        """
+        if self._pipeline_attached or pipeline is None or not hasattr(pipeline, "on_packet"):
+            return
+        pipeline.on_packet(self._on_packet)
+        self._pipeline_attached = True
+
+    def _on_packet(self, packet) -> None:
+        # May run on another thread than the event loop: only queue here; _handle_line drains it.
+        meta = getattr(packet, "signal", None)
+        if meta is None or not self.running:
+            return
+        try:
+            self._pending_packets.append(PacketObs(
+                t=time.time(), freq_hz=float(meta.frequency_mhz) * 1e6,
+                bw_hz=float(meta.bandwidth_khz) * 1e3, rssi=meta.rssi, snr=meta.snr,
+                sf=int(meta.spreading_factor),
+                freq_offset_hz=_optional_float(getattr(meta, "frequency_offset_hz", None)),
+            ))
+        except (TypeError, ValueError):
+            return
+
     # -- capture control ------------------------------------------------------
 
     @property
     def running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
 
-    async def begin_capture(self, **overrides) -> None:
+    async def begin_capture(self, mode=None, **overrides) -> None:
         """Raises ValueError for bad settings, RuntimeError if rtl_power is missing,
-        the dongle is claimed elsewhere, or the receiver will not start."""
+        the dongle is claimed elsewhere, or the receiver will not start.
+
+        ``mode`` is ``"sweep"`` (the whole region band, hopping) or ``"calibrate"`` (one hop parked
+        on the concentrator's channel, to measure the dongle's frequency error)."""
+        mode = mode or "sweep"
+        if mode not in ("sweep", "calibrate"):
+            raise ValueError("mode must be sweep or calibrate")
+        if mode == "calibrate" and self._radio is None:
+            raise ValueError("The concentrator channel is not known, so calibrate mode is unavailable")
         if shutil.which("rtl_power") is None:
             raise RuntimeError("rtl_power not found on PATH (install the rtl-sdr package)")
         async with self._lock:
             if self.running:
                 return
             self.settings = build_settings(self.default_settings, overrides)
-            band = band_for(self.settings.region)
-            bin_hz = self.settings.bin_khz * 1000.0
-            self._assembler = SweepAssembler(band["lo_hz"], band["hi_hz"], bin_hz)
-            self._detector = BurstDetector(
-                self._assembler.n_bins, bin_hz, band["lo_hz"], threshold_db=self.settings.threshold_db,
-            )
+            self.correlator.time_tol_s = max(4.0, 3.0 * self.settings.interval_s)
+            self.correlator.settle_s = self.correlator.time_tol_s + 1.0
+            self._pending_packets.clear()
+            if mode == "calibrate":
+                centre, _bandwidth = self._radio
+                band = {"lo_hz": centre - _CAL_SPAN_HZ / 2, "hi_hz": centre + _CAL_SPAN_HZ / 2,
+                        "name": "Calibration %.3f MHz" % (centre / 1e6)}
+                bin_hz = 10_000.0
+                self.settings = replace(self.settings, interval_s=1.0)    # rtl_power rounds to whole seconds
+                # rtl_power picks its own bin size; the detector grid is built from the first line.
+                self._assembler = None
+                self._detector = None
+            else:
+                band = band_for(self.settings.region)
+                bin_hz = self.settings.bin_khz * 1000.0
+                self._assembler = SweepAssembler(band["lo_hz"], band["hi_hz"], bin_hz)
+                self._detector = BurstDetector(
+                    self._assembler.n_bins, bin_hz, band["lo_hz"], threshold_db=self.settings.threshold_db,
+                )
+            if mode != self._mode:
+                self.reset_calibration()
+            self._mode = mode
+            self._active_band = dict(band)
+            self.correlator.ppm_from_matches = mode == "sweep"
             sdr_registry.claim(_OWNER)
             try:
                 await self._start_retrying(band, bin_hz)
@@ -115,18 +197,37 @@ class SpectrumService:
         self.rows.clear()
         self.events.clear()
         self.history.clear()
+        self.reset_calibration()
         self._dirty = True
         self._save_history(force=True)
+
+    def reset_calibration(self) -> None:
+        self._cal_logged_ppm = None
+        self._cal_logged_settled = 0
+        tolerance = self.correlator.time_tol_s
+        self.correlator = Correlator(time_tol_s=tolerance, settle_s=tolerance + 1.0)
+        self._pending_packets.clear()
+
+    def calibration(self) -> dict:
+        return {
+            **self.correlator.ppm_estimate(),
+            "curve": self.correlator.detection_curve(),
+            "packets_settled": self.correlator.settled,
+            "channel_samples": self.correlator.channel_samples,
+            "mode": self._mode,
+            "running": self.running,
+        }
 
     # -- data views -----------------------------------------------------------
 
     def status(self) -> dict:
-        band = band_for(self.settings.region)
+        band = self._active_band if self.running and self._active_band else band_for(self.settings.region)
         return {
             "running": self.running,
+            "mode": self._mode,
             "settings": self.settings.as_dict(),
             "band": {"lo_hz": band["lo_hz"], "hi_hz": band["hi_hz"], "name": band["name"]},
-            "columns": min(_WATERFALL_COLUMNS, self._assembler.n_bins if self._assembler else _WATERFALL_COLUMNS),
+            "columns": min(_WATERFALL_COLUMNS, self._detector.n_bins if self._detector else _WATERFALL_COLUMNS),
             "noise_floor_db": self._noise_floor,
             "sweeps": self._sweeps,
             "last_sweep_at": self._last_sweep_at,
@@ -158,6 +259,9 @@ class SpectrumService:
         if self.settings.gain_db > 0:
             cmd += ["-g", "%g" % self.settings.gain_db]
         cmd.append("-")
+        if shutil.which("stdbuf"):
+            # rtl_power block-buffers a pipe; line buffering keeps burst times honest.
+            cmd = ["stdbuf", "-oL"] + cmd
         last = ""
         for attempt in range(_START_RETRIES):
             self._last_error = ""
@@ -230,9 +334,14 @@ class SpectrumService:
 
     def _handle_line(self, line: str) -> None:
         hop = parse_rtl_power_line(line)
-        if hop is None or self._assembler is None or self._detector is None:
+        if hop is None:
             return
-        row = self._assembler.add(hop)
+        if self._mode == "calibrate":
+            row = self._calibrate_row(hop)
+        else:
+            if self._assembler is None or self._detector is None:
+                return
+            row = self._assembler.add(hop)
         if row is None:
             return
         now = time.time()
@@ -243,16 +352,116 @@ class SpectrumService:
         self._last_sweep_at = now
         self.rows.append({"seq": self._seq, "t": now, "v": downsample_max(row, _WATERFALL_COLUMNS)})
         region = self.settings.region
-        for em in emissions:
-            if not em.new:
-                continue
+        new_bursts = [em for em in emissions if em.new]
+        self._correlate(now, new_bursts)
+        ppm = self.correlator.ppm_estimate()["ppm"]
+        for em in new_bursts:
+            centroid = em.centroid_hz or em.center_hz
             self.events.append({
                 "t": now, "region": region, "freq_hz": int(em.center_hz), "width_hz": int(em.width_hz),
                 "peak_db": round(em.peak_db, 1), "snr_db": round(em.snr_db, 1), "protocol": "unknown",
+                "centroid_hz": int(centroid),
+                "freq_corrected_hz": None if ppm is None else int(centroid * (1 - ppm * 1e-6)),
             })
-            self.history.record(region, em.center_hz, em.width_hz, em.peak_db, now)
-            self._dirty = True
+            if self._mode == "sweep":
+                self.history.record(region, em.center_hz, em.width_hz, em.peak_db, now)
+                self._dirty = True
         self._save_history()
+
+    def _calibrate_row(self, hop):
+        """In calibrate mode one hop is the whole row; (re)build the detector on its real grid."""
+        n = len(hop.powers)
+        if self._detector is None or self._detector.n_bins != n or self._detector.bin_hz != hop.step_hz:
+            self._detector = BurstDetector(
+                n, hop.step_hz, hop.lo_hz, threshold_db=self.settings.threshold_db,
+            )
+            self._active_band = {"lo_hz": hop.lo_hz, "hi_hz": hop.hi_hz,
+                                 "name": (self._active_band or {}).get("name", "Calibration")}
+        return list(hop.powers)
+
+    def _accepts(self, em) -> bool:
+        """Calibrate mode: is *em* a strong, channel-sized burst centred on the channel?"""
+        if self._mode != "calibrate" or self._radio is None:
+            return False
+        centre, bandwidth = self._radio
+        return bool(
+            em.mid_hz and em.snr_db >= _CAL_MIN_SNR_DB
+            and abs(em.mid_hz - centre) <= _CAL_MAX_OFFSET_FRACTION * bandwidth
+            and _CAL_WIDTH_RATIO[0] <= em.core_width_hz / bandwidth <= _CAL_WIDTH_RATIO[1]
+        )
+
+    def _channel_samples(self, now: float, new_bursts: list) -> None:
+        """Calibrate mode: strong bursts on the concentrator's channel give offset samples."""
+        if self._mode != "calibrate" or self._radio is None:
+            return
+        centre, bandwidth = self._radio
+        for em in new_bursts:
+            near = abs((em.centroid_hz or em.center_hz) - centre) <= bandwidth
+            ok = self._accepts(em)
+            if near:
+                self.correlator.note_burst(now, centre, em.mid_hz, em.centroid_hz or em.center_hz,
+                                           em.snr_db, em.width_hz, em.core_width_hz, ok)
+            if ok:
+                self.correlator.add_channel_sample(now, centre, em.mid_hz, em.snr_db, em.core_width_hz)
+
+    def _correlate(self, now: float, new_bursts: list) -> None:
+        band = self._active_band or band_for(self.settings.region)
+        self._channel_samples(now, new_bursts)
+        while self._pending_packets:
+            obs = self._pending_packets.popleft()
+            if self._sweeps > _CALIBRATION_WARMUP_SWEEPS and band["lo_hz"] <= obs.freq_hz <= band["hi_hz"]:
+                self.correlator.add_packet(obs)
+        for em in new_bursts:
+            self.correlator.add_burst(BurstObs(
+                t=now, freq_hz=em.centroid_hz or em.center_hz, width_hz=em.width_hz, snr_db=em.snr_db,
+                profile=em.profile, profile_lo_hz=em.profile_lo_hz,
+                bin_hz=self._detector.bin_hz if self._detector else self.settings.bin_khz * 1000.0,
+                mid_hz=em.mid_hz, core_width_hz=em.core_width_hz, accepted=self._accepts(em),
+            ))
+        self.correlator.settle(now)
+        self._write_match_log()
+        self._log_calibration()
+
+    def _write_match_log(self) -> None:
+        """Append each settled packet's outcome to matches.jsonl (capped) for offline analysis."""
+        records = self.correlator.drain_records()
+        path = self._match_log_path
+        if not records or path is None:
+            return
+        try:
+            if path.exists() and path.stat().st_size > _MATCH_LOG_MAX_BYTES:
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a", encoding="utf-8") as handle:
+                for record in records:
+                    handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+        except OSError:
+            logger.warning("lora-spectrum could not write its match log")
+
+    def _log_calibration(self) -> None:
+        """Log when the ppm estimate moves, and a periodic summary while packets keep arriving."""
+        tick = time.monotonic()
+        if tick - self._cal_logged_at < _CAL_LOG_MIN_GAP_SECS:
+            return
+        est = self.correlator.ppm_estimate()
+        ppm = est["ppm"]
+        moved = ppm is not None and (
+            self._cal_logged_ppm is None or abs(ppm - self._cal_logged_ppm) >= _CAL_LOG_PPM_STEP)
+        settled = self.correlator.settled
+        due = tick - self._cal_logged_at >= _CAL_LOG_SUMMARY_SECS and settled != self._cal_logged_settled
+        if not (moved or due):
+            return
+        logger.info(
+            "lora-spectrum calibration: dongle %s [%s] (spread %s ppm, %d samples; raw %s, %d referenced); "
+            "%d packets settled, %d seen",
+            "n/a" if ppm is None else "%+.2f ppm" % ppm, est["source"], est["spread_ppm"], est["n"],
+            "n/a" if est["raw_ppm"] is None else "%+.2f ppm" % est["raw_ppm"], est["referenced_n"],
+            settled, self.correlator.seen,
+        )
+        self._cal_logged_at = tick
+        self._cal_logged_settled = settled
+        if ppm is not None:
+            self._cal_logged_ppm = ppm
 
     def _load_history(self) -> None:
         if self._history_path is None:
