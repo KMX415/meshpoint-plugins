@@ -15,6 +15,7 @@ class SpectrumSettings:
     gain_db: float = 0.0         # 0 = automatic gain
     bin_khz: float = 25.0
     threshold_db: float = 10.0   # excess over baseline that counts as activity
+    ppm: int = 0                 # dongle crystal correction passed to rtl_power -p
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -25,6 +26,7 @@ _LIMITS = {
     "gain_db": (0.0, 50.0),
     "bin_khz": (10.0, 100.0),
     "threshold_db": (3.0, 30.0),
+    "ppm": (-100.0, 100.0),
 }
 
 
@@ -50,4 +52,5 @@ def build_settings(base: SpectrumSettings, overrides: dict) -> SpectrumSettings:
     band_for(values["region"])
     for name in _LIMITS:
         values[name] = _number(name, values[name])
+    values["ppm"] = int(round(values["ppm"]))    # rtl_power takes whole ppm
     return SpectrumSettings(**values)
