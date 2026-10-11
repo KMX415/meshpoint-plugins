@@ -182,6 +182,28 @@ class ClaimOrderTests(unittest.TestCase):
         self.assertTrue(first["hit"])
 
 
+class RtlPowerCommandTests(unittest.TestCase):
+    BAND = {"lo_hz": 905_475_000, "hi_hz": 907_275_000}
+
+    def command(self, config):
+        service_mod = importlib.import_module(PKG + ".service")
+        service = service_mod.SpectrumService(config, "US", None)
+        cmd = service._rtl_power_command(self.BAND, 10_000)
+        return cmd[cmd.index("rtl_power"):]
+
+    def test_no_ppm_flag_by_default(self):
+        self.assertNotIn("-p", self.command({}))
+
+    def test_configured_ppm_is_passed_as_a_whole_number(self):
+        cmd = self.command({"ppm": 16.5})
+        self.assertEqual(cmd[cmd.index("-p") + 1], "16")    # round-half-even, rtl_power takes ints
+
+    def test_negative_ppm_is_passed_through_and_the_output_arg_stays_last(self):
+        cmd = self.command({"ppm": -7})
+        self.assertEqual(cmd[cmd.index("-p") + 1], "-7")
+        self.assertEqual(cmd[-1], "-")
+
+
 class PlausibilityTests(unittest.TestCase):
     def test_limit_is_in_ppm_not_hertz(self):
         limit_hz = correlate.MAX_PLAUSIBLE_PPM * F / 1e6

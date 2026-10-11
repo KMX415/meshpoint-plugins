@@ -65,7 +65,7 @@ class SpectrumService:
         base = SpectrumSettings()
         self.default_settings = build_settings(
             base, {"region": config.get("region") or region, **{
-                k: config.get(k) for k in ("interval_s", "gain_db", "bin_khz", "threshold_db")
+                k: config.get(k) for k in ("interval_s", "gain_db", "bin_khz", "threshold_db", "ppm")
             }},
         )
         self.settings = self.default_settings
@@ -253,15 +253,21 @@ class SpectrumService:
 
     # -- internals ------------------------------------------------------------
 
-    async def _start_retrying(self, band, bin_hz) -> None:
+    def _rtl_power_command(self, band, bin_hz) -> list:
         cmd = ["rtl_power", "-f", "%d:%d:%d" % (band["lo_hz"], band["hi_hz"], bin_hz),
                "-i", "%g" % self.settings.interval_s, "-c", "20%"]
         if self.settings.gain_db > 0:
             cmd += ["-g", "%g" % self.settings.gain_db]
+        if self.settings.ppm:
+            cmd += ["-p", "%d" % self.settings.ppm]
         cmd.append("-")
         if shutil.which("stdbuf"):
             # rtl_power block-buffers a pipe; line buffering keeps burst times honest.
             cmd = ["stdbuf", "-oL"] + cmd
+        return cmd
+
+    async def _start_retrying(self, band, bin_hz) -> None:
+        cmd = self._rtl_power_command(band, bin_hz)
         last = ""
         for attempt in range(_START_RETRIES):
             self._last_error = ""
@@ -452,11 +458,11 @@ class SpectrumService:
         if not (moved or due):
             return
         logger.info(
-            "lora-spectrum calibration: dongle %s [%s] (spread %s ppm, %d samples; raw %s, %d referenced); "
-            "%d packets settled, %d seen",
+            "lora-spectrum calibration: dongle %s [%s] (spread %s ppm, %d samples; raw %s, %d referenced; "
+            "applied -p %d); %d packets settled, %d seen",
             "n/a" if ppm is None else "%+.2f ppm" % ppm, est["source"], est["spread_ppm"], est["n"],
             "n/a" if est["raw_ppm"] is None else "%+.2f ppm" % est["raw_ppm"], est["referenced_n"],
-            settled, self.correlator.seen,
+            self.settings.ppm, settled, self.correlator.seen,
         )
         self._cal_logged_at = tick
         self._cal_logged_settled = settled

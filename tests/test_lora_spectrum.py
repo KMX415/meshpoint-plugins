@@ -224,6 +224,19 @@ class SettingsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 settings.build_settings(base, bad)
 
+    def test_ppm_defaults_to_none_and_is_rounded_to_a_whole_number(self):
+        base = settings.SpectrumSettings()
+        self.assertEqual(settings.build_settings(base, {}).ppm, 0)
+        out = settings.build_settings(base, {"ppm": 16.6})
+        self.assertEqual(out.ppm, 17)
+        self.assertIsInstance(out.ppm, int)
+        self.assertEqual(settings.build_settings(base, {"ppm": -5}).ppm, -5)
+
+    def test_ppm_out_of_range_is_rejected(self):
+        for bad in (101, -101, True, "x", float("nan")):
+            with self.assertRaises(ValueError):
+                settings.build_settings(settings.SpectrumSettings(), {"ppm": bad})
+
     def test_region_table_matches_core_keys(self):
         self.assertEqual(set(bands.REGION_BANDS), {"US", "EU_868", "ANZ", "IN", "KR", "SG_923"})
         for key, band in bands.REGION_BANDS.items():

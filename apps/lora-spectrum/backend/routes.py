@@ -25,6 +25,7 @@ class StartRequest(BaseModel):
     gain_db: Optional[float] = Field(default=None, ge=0, le=50)
     bin_khz: Optional[float] = Field(default=None, ge=10, le=100)
     threshold_db: Optional[float] = Field(default=None, ge=3, le=30)
+    ppm: Optional[int] = Field(default=None, ge=-100, le=100)
 
 
 router = APIRouter(prefix="/api/lora-spectrum", tags=["lora-spectrum"])

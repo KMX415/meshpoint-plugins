@@ -32,7 +32,7 @@ validated on RF hardware.
 ## Settings
 
 Defaults can be set under `plugins.lora-spectrum` in `config/local.yaml`
-(`region`, `interval_s`, `gain_db`, `bin_khz`, `threshold_db`), or changed per run on
+(`region`, `interval_s`, `gain_db`, `bin_khz`, `threshold_db`, `ppm`), or changed per run on
 the tab:
 
 | Setting | Meaning | Range |
@@ -42,6 +42,7 @@ the tab:
 | `gain_db` | Tuner gain, 0 = automatic | 0-50 |
 | `bin_khz` | Frequency resolution | 10-100 |
 | `threshold_db` | Excess over baseline that counts as activity | 3-30 |
+| `ppm` | Dongle crystal correction, passed to `rtl_power -p`; 0 = none. Set it to the calibrated value; the calibration estimate then reports what is left over | -100 to 100 |
 
 ## HTTP API
 
