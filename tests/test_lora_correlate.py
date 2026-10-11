@@ -194,13 +194,17 @@ class RtlPowerCommandTests(unittest.TestCase):
     def test_no_ppm_flag_by_default(self):
         self.assertNotIn("-p", self.command({}))
 
-    def test_configured_ppm_is_passed_as_a_whole_number(self):
-        cmd = self.command({"ppm": 16.5})
-        self.assertEqual(cmd[cmd.index("-p") + 1], "16")    # round-half-even, rtl_power takes ints
+    def test_a_positive_error_is_corrected_by_a_negative_p(self):
+        cmd = self.command({"ppm": 17})
+        self.assertEqual(cmd[cmd.index("-p") + 1], "-17")
 
-    def test_negative_ppm_is_passed_through_and_the_output_arg_stays_last(self):
+    def test_configured_ppm_is_rounded_to_a_whole_number(self):
+        cmd = self.command({"ppm": 16.5})
+        self.assertEqual(cmd[cmd.index("-p") + 1], "-16")    # round-half-even, rtl_power takes ints
+
+    def test_a_dongle_reading_low_gets_a_positive_p_and_the_output_arg_stays_last(self):
         cmd = self.command({"ppm": -7})
-        self.assertEqual(cmd[cmd.index("-p") + 1], "-7")
+        self.assertEqual(cmd[cmd.index("-p") + 1], "7")
         self.assertEqual(cmd[-1], "-")
 
 
