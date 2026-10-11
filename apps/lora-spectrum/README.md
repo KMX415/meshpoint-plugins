@@ -42,7 +42,7 @@ the tab:
 | `gain_db` | Tuner gain, 0 = automatic | 0-50 |
 | `bin_khz` | Frequency resolution | 10-100 |
 | `threshold_db` | Excess over baseline that counts as activity | 3-30 |
-| `ppm` | Dongle crystal correction, passed to `rtl_power -p`; 0 = none. Set it to the calibrated value; the calibration estimate then reports what is left over | -100 to 100 |
+| `ppm` | The dongle's error as the calibration estimate reports it (positive = the dongle reads frequencies high); 0 = none. The plugin passes it to `rtl_power` as `-p -ppm`, so a dongle reading +17 ppm high gets `ppm: 17`. The calibration estimate then shows what is left over | -100 to 100 |
 
 ## HTTP API
 

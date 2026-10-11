@@ -259,7 +259,10 @@ class SpectrumService:
         if self.settings.gain_db > 0:
             cmd += ["-g", "%g" % self.settings.gain_db]
         if self.settings.ppm:
-            cmd += ["-p", "%d" % self.settings.ppm]
+            # The setting is the dongle's error as the calibration estimate reports it (positive = reads high).
+            # rtl_power -p moves the reading the other way, so the correction is passed negated
+            # (measured: -p 17 raised a +17.9 ppm reading to +35.1 ppm; -p -17 brought it to -1.1 ppm).
+            cmd += ["-p", "%d" % -self.settings.ppm]
         cmd.append("-")
         if shutil.which("stdbuf"):
             # rtl_power block-buffers a pipe; line buffering keeps burst times honest.
