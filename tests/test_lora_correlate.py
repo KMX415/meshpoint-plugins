@@ -264,7 +264,7 @@ class ReferencedEstimateTests(unittest.TestCase):
             for _ in range(n_each):
                 c.add_packet(correlate.PacketObs(
                     t=t, freq_hz=F, bw_hz=BW, rssi=-60.0,
-                    freq_offset_hz=node_hz if with_offset else None))
+                    freq_offset_hz=-node_hz if with_offset else None))
                 # the dongle reads the node's true frequency plus its own error
                 c.add_burst(correlate.BurstObs(
                     t=t + 0.2, freq_hz=F, width_hz=BW, mid_hz=F + node_hz + self.DONGLE_ERR_HZ,
@@ -306,11 +306,11 @@ class ReferencedEstimateTests(unittest.TestCase):
         self.assertEqual(c.ppm_estimate()["referenced_n"], 0)
 
     def test_the_wrong_sign_would_not_collapse_the_transmitters(self):
-        # Documents why the sign needs confirming on live data: with the opposite sign the
-        # two nodes' errors would no longer cancel.
+        # Documents why the sign matters: the hardware reports the offset receiver-relative (checked with the Heltec,
+        # slope -1), and with the opposite sign the two nodes' errors would no longer cancel.
         original = correlate.FREQ_OFFSET_SIGN
         try:
-            correlate.FREQ_OFFSET_SIGN = -1
+            correlate.FREQ_OFFSET_SIGN = +1
             c = correlate.Correlator()
             # small node errors keep the wrong-sign result inside the plausibility limit
             self.feed(c, [3_000.0, 5_000.0])

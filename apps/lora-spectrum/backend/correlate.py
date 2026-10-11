@@ -20,10 +20,11 @@ from typing import Optional
 RSSI_BIN_DB = 5
 MIN_PPM_SAMPLES = 20
 MIN_REFERENCED_SAMPLES = 10
-# The HAL reports a packet's frequency error against the channel centre. A positive value is
-# taken to mean the transmitter is above the centre. Confirm against live data (two nodes with
-# different crystals should collapse to one dongle error with the right sign) before trusting.
-FREQ_OFFSET_SIGN = 1
+# The HAL's per-packet offset is receiver-relative: channel centre minus transmitter, so a positive
+# value means the transmitter is BELOW the centre and the transmitter's true frequency is
+# nominal - offset. Measured 2026-10-11 with the Heltec transmitting at known shifts: reported
+# offset versus true shift has slope -1.001 (+5 kHz reads -4489 Hz, -5 kHz reads +5516 Hz).
+FREQ_OFFSET_SIGN = -1
 MAX_PPM_SAMPLES = 500
 # A frequency error larger than this cannot be a crystal (dongle plus transmitter) and is a
 # noise burst paired with the wrong packet, so it is kept out of the ppm estimate. It does not
