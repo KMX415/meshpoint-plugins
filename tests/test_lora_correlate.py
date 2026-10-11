@@ -182,6 +182,53 @@ class ClaimOrderTests(unittest.TestCase):
         self.assertTrue(first["hit"])
 
 
+class PlausibilityTests(unittest.TestCase):
+    def test_limit_is_in_ppm_not_hertz(self):
+        limit_hz = correlate.MAX_PLAUSIBLE_PPM * F / 1e6
+        self.assertTrue(correlate.plausible_offset(F, limit_hz - 1))
+        self.assertTrue(correlate.plausible_offset(F, -(limit_hz - 1)))
+        self.assertFalse(correlate.plausible_offset(F, limit_hz + 1))
+        self.assertFalse(correlate.plausible_offset(0.0, 0.0))
+
+    def test_a_far_off_match_is_a_hit_but_not_a_ppm_sample(self):
+        c = correlate.Correlator()
+        for i in range(30):
+            c.add_packet(pkt(100.0 + 12 * i))
+            c.add_burst(burst(100.2 + 12 * i, offset_hz=40_000.0))
+        c.settle(1000.0)
+        self.assertEqual(c.seen, 30)
+        self.assertIsNone(c.ppm_estimate()["ppm"])
+        self.assertEqual(c.ppm_estimate()["n"], 0)
+
+    def test_noise_matches_do_not_move_the_estimate(self):
+        c = correlate.Correlator()
+        for i in range(30):
+            off = 17_000.0 if i % 3 else -163_000.0
+            c.add_packet(pkt(100.0 + 12 * i))
+            c.add_burst(burst(100.2 + 12 * i, offset_hz=off))
+        c.settle(1000.0)
+        est = c.ppm_estimate()
+        self.assertEqual(est["n"], 20)
+        self.assertAlmostEqual(est["ppm"], 17_000.0 / F * 1e6, delta=0.05)
+
+    def test_an_implausible_referenced_error_is_recorded_but_not_used(self):
+        c = correlate.Correlator()
+        for i in range(12):
+            c.add_packet(correlate.PacketObs(t=100.0 + 12 * i, freq_hz=F, bw_hz=BW, rssi=-60.0,
+                                             freq_offset_hz=0.0))
+            c.add_burst(correlate.BurstObs(t=100.2 + 12 * i, freq_hz=F, width_hz=BW,
+                                           mid_hz=F + 90_000.0, core_width_hz=BW, accepted=True))
+        c.settle(1000.0)
+        self.assertEqual(c.ppm_estimate()["referenced_n"], 0)
+        self.assertTrue(all(r.get("ref") == 90_000 for r in c.drain_records()))
+
+    def test_an_implausible_channel_sample_is_ignored(self):
+        c = correlate.Correlator()
+        for i in range(25):
+            c.add_channel_sample(i, F, F + 60_000.0, 30.0, BW)
+        self.assertIsNone(c.ppm_estimate()["ppm"])
+
+
 class ReferencedEstimateTests(unittest.TestCase):
     DONGLE_ERR_HZ = 14_000.0
 
@@ -239,7 +286,8 @@ class ReferencedEstimateTests(unittest.TestCase):
         try:
             correlate.FREQ_OFFSET_SIGN = -1
             c = correlate.Correlator()
-            self.feed(c, [8_000.0, 11_600.0])
+            # small node errors keep the wrong-sign result inside the plausibility limit
+            self.feed(c, [3_000.0, 5_000.0])
             self.assertGreater(c.ppm_estimate()["spread_ppm"], 1.0)
         finally:
             correlate.FREQ_OFFSET_SIGN = original
