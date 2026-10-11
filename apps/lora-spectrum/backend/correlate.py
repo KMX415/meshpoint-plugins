@@ -25,6 +25,10 @@ MIN_REFERENCED_SAMPLES = 10
 # different crystals should collapse to one dongle error with the right sign) before trusting.
 FREQ_OFFSET_SIGN = 1
 MAX_PPM_SAMPLES = 500
+# A frequency error larger than this cannot be a crystal (dongle plus transmitter) and is a
+# noise burst paired with the wrong packet, so it is kept out of the ppm estimate. It does not
+# affect hit counting.
+MAX_PLAUSIBLE_PPM = 30.0
 MAX_RECORDS = 2000
 HIT_WIDTH_RATIO = (0.2, 3.0)    # burst width / packet bandwidth that can be the same signal
 PPM_WIDTH_RATIO = (0.7, 1.3)    # tighter: only near-complete bursts give a trustworthy centre
@@ -60,6 +64,11 @@ def rssi_bin(rssi: Optional[float]) -> Optional[int]:
     if rssi is None:
         return None
     return int(rssi // RSSI_BIN_DB) * RSSI_BIN_DB
+
+
+def plausible_offset(freq_hz: float, offset_hz: float) -> bool:
+    """True if *offset_hz* at *freq_hz* is small enough to be crystal error."""
+    return freq_hz > 0 and abs(offset_hz) / freq_hz * 1e6 <= MAX_PLAUSIBLE_PPM
 
 
 def width_ratio(packet: PacketObs, burst: BurstObs) -> float:
@@ -170,10 +179,13 @@ class Correlator:
                     # the transmitter really was: the transmitter's own error drops out.
                     truth = packet.freq_hz + FREQ_OFFSET_SIGN * packet.freq_offset_hz
                     error = burst.mid_hz - truth
-                    self._ref_offsets.append((packet.freq_hz, error))
                     record["ref"] = int(error)
-            if self.ppm_from_matches and PPM_WIDTH_RATIO[0] <= width_ratio(packet, burst) <= PPM_WIDTH_RATIO[1]:
-                self._offsets.append((packet.freq_hz, burst.freq_hz - packet.freq_hz))
+                    if plausible_offset(packet.freq_hz, error):
+                        self._ref_offsets.append((packet.freq_hz, error))
+            offset = burst.freq_hz - packet.freq_hz
+            if (self.ppm_from_matches and PPM_WIDTH_RATIO[0] <= width_ratio(packet, burst) <= PPM_WIDTH_RATIO[1]
+                    and plausible_offset(packet.freq_hz, offset)):
+                self._offsets.append((packet.freq_hz, offset))
         self._records.append(record)
 
     def add_channel_sample(self, t: float, nominal_hz: float, measured_hz: float, snr_db: float,
@@ -184,7 +196,8 @@ class Correlator:
         average out in the median, leaving the dongle's error.
         """
         self.channel_samples += 1
-        self._offsets.append((nominal_hz, measured_hz - nominal_hz))
+        if plausible_offset(nominal_hz, measured_hz - nominal_hz):
+            self._offsets.append((nominal_hz, measured_hz - nominal_hz))
         self._records.append({
             "kind": "channel", "t": round(t, 3), "f": int(nominal_hz), "off": int(measured_hz - nominal_hz),
             "snr": round(snr_db, 1), "core": int(core_width_hz),
