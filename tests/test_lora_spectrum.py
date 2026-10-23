@@ -312,6 +312,30 @@ class SurveyTests(unittest.TestCase):
         for bad in ("../x", "survey-1", "survey-20261010T000000Z/../a", "", None, "survey-20261010T000000Z.json"):
             self.assertFalse(survey.is_valid_id(bad))
 
+    def test_one_stray_sweep_does_not_make_a_channel_occupied(self):
+        acc = survey.SurveyAccumulator(902_000_000, 50_000.0, 8, 10.0)
+        for k in range(200):
+            row = [NOISE] * 8
+            if k == 7:
+                row[0] = NOISE + 20           # a single noisy sweep in bucket 0
+            if k % 2 == 0:
+                row[4] = NOISE + 20           # bucket 2 is busy half the time
+            acc.add_row(row, float(k))
+        ch = acc.channels()
+        self.assertEqual([c["occupied"] for c in ch], [False, False, True, False])
+        self.assertEqual(ch[0]["active_sweeps"], 1)
+        report = survey.build_report(
+            acc, survey_id=survey.make_id(1_700_000_000), meta=survey.build_meta(), region="US",
+            band={"name": "US 915", "lo_hz": 902_000_000, "hi_hz": 902_400_000}, settings={}, started_at=0.0,
+            ended_at=10.0, requested_s=None, reason="stopped")
+        self.assertEqual((report["active_buckets"], report["occupied_buckets"]), (2, 1))
+        self.assertGreaterEqual(report["occupied_cutoff"], survey.MIN_OCCUPIED_DUTY)
+
+    def test_cutoff_rises_with_the_surveys_own_noise_level(self):
+        self.assertEqual(survey.occupied_cutoff([]), survey.MIN_OCCUPIED_DUTY)
+        self.assertEqual(survey.occupied_cutoff([0.0, 0.001, 0.002]), survey.MIN_OCCUPIED_DUTY)
+        self.assertAlmostEqual(survey.occupied_cutoff([0.05, 0.05, 0.05]), 0.15)
+
     def report(self, ts=1_700_000_000, sweeps=3):
         acc = self.acc()
         for k in range(sweeps):
@@ -329,7 +353,7 @@ class SurveyTests(unittest.TestCase):
         self.assertEqual((report["sweeps"], report["duration_s"], report["occupied_buckets"]), (3, 90.0, 1))
         self.assertEqual(report["stopped_reason"], "stopped")
         lines = survey.report_csv(report).splitlines()
-        self.assertEqual(lines[0], "freq_mhz,duty_pct,active_sweeps,bursts,mean_peak_db,max_db,protocol,confidence")
+        self.assertEqual(lines[0], "freq_mhz,duty_pct,active_sweeps,bursts,mean_peak_db,max_db,occupied,protocol,confidence")
         self.assertEqual(lines[3].split(",")[:4], ["902.2500", "100.00", "3", "1"])
 
     def test_store_round_trip_list_delete_and_cap(self):
@@ -455,7 +479,7 @@ class SurveyProtocolTests(unittest.TestCase):
         self.assertTrue(ch[1]["why"])
         self.assertEqual((ch[3]["protocol"], ch[3]["confidence"]), ("meshcore", "confirmed"))
         self.assertNotIn("protocol", acc.channels()[0])
-        self.assertIn("protocol,confidence", survey.report_csv({"channels": [dict(ch[3], duty=0.5)]}))
+        self.assertIn("occupied,protocol,confidence", survey.report_csv({"channels": [dict(ch[3], duty=0.5)]}))
 
 
 class SurveyServiceTests(unittest.IsolatedAsyncioTestCase):
