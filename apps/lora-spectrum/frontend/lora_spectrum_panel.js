@@ -263,9 +263,13 @@
         }
 
         _channelTable(channels) {
-            const top = channels.filter((c) => c.active_sweeps > 0)
+            const flagged = channels.some((c) => 'occupied' in c);    // surveys saved before 0.4.1 have no flag
+            const top = channels.filter((c) => (flagged ? c.occupied : c.active_sweeps > 0))
                 .sort((a, b) => b.duty - a.duty).slice(0, 15);
-            if (!top.length) return '<div>No channel showed activity above the noise floor.</div>';
+            if (!top.length) {
+                const best = channels.reduce((m, c) => (c.duty > m ? c.duty : m), 0);
+                return `<div>No channel was busier than noise alone would make it (busiest: ${(best * 100).toFixed(1)}% of sweeps).</div>`;
+            }
             return '<table class="lsp-table"><tr><th>MHz</th><th>Duty %</th><th>Bursts</th>'
                 + '<th>Mean peak dB</th><th>Max dB</th><th>Protocol</th></tr>'
                 + top.map((c) => `<tr><td>${this._mhz(c.freq_hz)}</td><td>${(c.duty * 100).toFixed(1)}</td>`
@@ -293,11 +297,12 @@
                 el.innerHTML = `<div>Running: ${this._duration(current.elapsed_s)} elapsed${left}, `
                     + `${current.sweeps} sweeps. ${this._metaLine(current.meta)}</div>`
                     + this._channelTable(current.channels)
-                    + '<div>Top channels so far, by share of sweeps with energy over the noise floor.</div>';
+                    + '<div>Occupied channels so far, by share of sweeps with energy over the noise floor.</div>';
             } else if (current.last) {
                 const r = current.last;
                 el.innerHTML = `<div>Last survey: ${this._esc(r.id)} (${this._esc(r.stopped_reason)}), `
-                    + `${this._duration(r.duration_s)}, ${r.sweeps} sweeps, ${r.occupied_buckets} channels with activity. `
+                    + `${this._duration(r.duration_s)}, ${r.sweeps} sweeps, ${r.occupied_buckets} occupied channels`
+                    + `${r.occupied_cutoff ? ` (duty at least ${(r.occupied_cutoff * 100).toFixed(1)}%)` : ''}. `
                     + `${this._metaLine(r.meta)}</div>` + this._channelTable(r.channels);
             } else {
                 el.textContent = 'No survey run yet.';

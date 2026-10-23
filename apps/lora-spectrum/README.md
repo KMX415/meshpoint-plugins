@@ -61,6 +61,10 @@ For each channel the report records:
   above that sweep's median (the noise floor). A steady carrier counts as occupied.
 - **Bursts**: new bursts the detector flagged in the channel.
 - **Mean peak / max dB**: the channel's per-sweep peak power, averaged and maximised.
+- **Occupied**: a channel counts as occupied when its duty reaches the larger of 1% and three times
+  the survey's median duty. Noise alone pushes a quiet channel over the threshold in an occasional sweep
+  (a first survey had a median duty of 0.5%, so almost every channel was "active" once), so the report keeps
+  `active_buckets` (any activity) apart from `occupied_buckets`, and records the `occupied_cutoff` used.
 - **Protocol / confidence**: see *Protocol labels*. A channel with energy but no located burst is `unknown`.
 
 Duty is a count of sweep snapshots, **not airtime**. A short burst between visits to a

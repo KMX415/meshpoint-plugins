@@ -23,6 +23,12 @@ from typing import Optional
 
 BUCKET_HZ = 100_000.0
 _EVIDENCE_KEEP = 50
+# A sweep puts a channel over the threshold now and then by noise alone (a first survey: median duty
+# about 0.5%, busiest channel 1.6%), so "active in one sweep" does not mean occupied. A channel counts as
+# occupied when its duty reaches the larger of this floor and a multiple of the survey's median duty,
+# which is what noise alone gives in that survey.
+MIN_OCCUPIED_DUTY = 0.01
+NOISE_MULTIPLE = 3.0
 MAX_SURVEY_MINUTES = 7 * 24 * 60
 MAX_SAVED = 50
 _REPORT_VERSION = 1
@@ -40,6 +46,12 @@ class SurveyMeta:
 
     def as_dict(self) -> dict:
         return asdict(self)
+
+
+def occupied_cutoff(duties) -> float:
+    """Duty (0-1) a channel must reach to count as occupied."""
+    duties = list(duties)
+    return max(MIN_OCCUPIED_DUTY, NOISE_MULTIPLE * median(duties)) if duties else MIN_OCCUPIED_DUTY
 
 
 def build_meta(**fields) -> SurveyMeta:
@@ -173,6 +185,9 @@ class SurveyAccumulator:
                     record.update({"protocol": result["label"], "confidence": result["confidence"],
                                    "why": result["evidence"]})
                 out.append(record)
+        cutoff = occupied_cutoff(c["duty"] for c in out)
+        for record in out:
+            record["occupied"] = record["duty"] >= cutoff
         return out
 
     def noise_floor(self) -> dict:
@@ -201,7 +216,9 @@ def build_report(acc: SurveyAccumulator, *, survey_id: str, meta: SurveyMeta, re
         "stopped_reason": reason,
         "sweeps": acc.sweeps,
         "noise_floor": acc.noise_floor(),
-        "occupied_buckets": sum(1 for c in channels if c["active_sweeps"]),
+        "active_buckets": sum(1 for c in channels if c["active_sweeps"]),
+        "occupied_cutoff": occupied_cutoff(c["duty"] for c in channels),
+        "occupied_buckets": sum(1 for c in channels if c["occupied"]),
         "channels": channels,
     }
 
@@ -210,11 +227,11 @@ def report_csv(report: dict) -> str:
     out = io.StringIO()
     writer = csv.writer(out, lineterminator="\n")
     writer.writerow(["freq_mhz", "duty_pct", "active_sweeps", "bursts", "mean_peak_db", "max_db",
-                     "protocol", "confidence"])
+                     "occupied", "protocol", "confidence"])
     for c in report.get("channels", []):
         writer.writerow(["%.4f" % (c["freq_hz"] / 1e6), "%.2f" % (c["duty"] * 100), c["active_sweeps"],
-                         c["bursts"], c["mean_peak_db"], c["max_db"], c.get("protocol", ""),
-                         c.get("confidence", "")])
+                         c["bursts"], c["mean_peak_db"], c["max_db"], "yes" if c.get("occupied") else "no",
+                         c.get("protocol", ""), c.get("confidence", "")])
     return out.getvalue()
 
 
