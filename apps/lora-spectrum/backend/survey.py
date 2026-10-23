@@ -22,6 +22,7 @@ from statistics import median
 from typing import Optional
 
 BUCKET_HZ = 100_000.0
+_EVIDENCE_KEEP = 50
 MAX_SURVEY_MINUTES = 7 * 24 * 60
 MAX_SAVED = 50
 _REPORT_VERSION = 1
@@ -87,6 +88,9 @@ class SurveyAccumulator:
         n_buckets = self._bucket_of[-1] + 1
         self._active = [0] * n_buckets
         self._bursts = [0] * n_buckets
+        self._freqs: list = [[] for _ in range(n_buckets)]
+        self._widths: list = [[] for _ in range(n_buckets)]
+        self._confirmed: list = [{} for _ in range(n_buckets)]
         self._sum_db = [0.0] * n_buckets
         self._max_db = [float("-inf")] * n_buckets
         self.sweeps = 0
@@ -120,23 +124,55 @@ class SurveyAccumulator:
             self.first_at = t
         self.last_at = t
 
-    def add_burst(self, center_hz: float) -> None:
-        b = int((center_hz - self.band_lo_hz) // self.bucket_hz)
-        if 0 <= b < self.n_buckets:
-            self._bursts[b] += 1
+    def _bucket(self, hz: float) -> Optional[int]:
+        b = int((hz - self.band_lo_hz) // self.bucket_hz)
+        return b if 0 <= b < self.n_buckets else None
 
-    def channels(self) -> list:
+    def add_burst(self, center_hz: float, freq_hz: Optional[float] = None, width_hz: float = 0.0) -> None:
+        """*center_hz* picks the bucket; *freq_hz* (corrected centroid) and *width_hz* feed the protocol guess."""
+        b = self._bucket(center_hz)
+        if b is None:
+            return
+        self._bursts[b] += 1
+        if freq_hz:
+            self._freqs[b] = (self._freqs[b] + [float(freq_hz)])[-_EVIDENCE_KEEP:]
+        if width_hz:
+            self._widths[b] = (self._widths[b] + [float(width_hz)])[-_EVIDENCE_KEEP:]
+
+    def note_confirmed(self, freq_hz: float, protocol: str) -> None:
+        b = self._bucket(freq_hz)
+        if b is not None:
+            self._confirmed[b][protocol] = self._confirmed[b].get(protocol, 0) + 1
+
+    def evidence(self, b: int) -> dict:
+        """What was seen in bucket *b*: median burst frequency and its spread, widths, decoded counts."""
+        freqs = sorted(self._freqs[b])
+        return {
+            "freq_hz": median(freqs) if freqs else None,
+            "spread_hz": freqs[-1] - freqs[0] if freqs else 0.0,
+            "widths_hz": list(self._widths[b]),
+            "confirmed": dict(self._confirmed[b]),
+        }
+
+    def channels(self, classify=None) -> list:
+        """One record per bucket. *classify*, if given, is called as ``classify(evidence_dict)`` and
+        its ``label`` / ``confidence`` / ``evidence`` are added as ``protocol`` / ``confidence`` / ``why``."""
         out = []
         for b in range(self.n_buckets):
             if self.sweeps:
-                out.append({
+                record = {
                     "freq_hz": int(self.band_lo_hz + (b + 0.5) * self.bucket_hz),
                     "duty": round(self._active[b] / self.sweeps, 4),
                     "active_sweeps": self._active[b],
                     "bursts": self._bursts[b],
                     "mean_peak_db": round(self._sum_db[b] / self.sweeps, 1),
                     "max_db": round(self._max_db[b], 1),
-                })
+                }
+                if classify is not None:
+                    result = classify(self.evidence(b))
+                    record.update({"protocol": result["label"], "confidence": result["confidence"],
+                                   "why": result["evidence"]})
+                out.append(record)
         return out
 
     def noise_floor(self) -> dict:
@@ -148,8 +184,8 @@ class SurveyAccumulator:
 
 def build_report(acc: SurveyAccumulator, *, survey_id: str, meta: SurveyMeta, region: str, band: dict,
                  settings: dict, started_at: float, ended_at: float, requested_s: Optional[float],
-                 reason: str) -> dict:
-    channels = acc.channels()
+                 reason: str, classify=None) -> dict:
+    channels = acc.channels(classify)
     return {
         "version": _REPORT_VERSION,
         "id": survey_id,
@@ -173,10 +209,12 @@ def build_report(acc: SurveyAccumulator, *, survey_id: str, meta: SurveyMeta, re
 def report_csv(report: dict) -> str:
     out = io.StringIO()
     writer = csv.writer(out, lineterminator="\n")
-    writer.writerow(["freq_mhz", "duty_pct", "active_sweeps", "bursts", "mean_peak_db", "max_db"])
+    writer.writerow(["freq_mhz", "duty_pct", "active_sweeps", "bursts", "mean_peak_db", "max_db",
+                     "protocol", "confidence"])
     for c in report.get("channels", []):
         writer.writerow(["%.4f" % (c["freq_hz"] / 1e6), "%.2f" % (c["duty"] * 100), c["active_sweeps"],
-                         c["bursts"], c["mean_peak_db"], c["max_db"]])
+                         c["bursts"], c["mean_peak_db"], c["max_db"], c.get("protocol", ""),
+                         c.get("confidence", "")])
     return out.getvalue()
 
 

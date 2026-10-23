@@ -2,6 +2,7 @@ import importlib
 import importlib.util
 from pathlib import Path
 import sys
+import time
 import unittest
 
 BACKEND = Path(__file__).resolve().parents[1] / "apps/lora-spectrum/backend"
@@ -27,6 +28,7 @@ history = importlib.import_module(PKG + ".history")
 settings = importlib.import_module(PKG + ".settings")
 sweep = importlib.import_module(PKG + ".sweep")
 survey = importlib.import_module(PKG + ".survey")
+protocol = importlib.import_module(PKG + ".protocol")
 
 NOISE = -60.0
 
@@ -327,7 +329,7 @@ class SurveyTests(unittest.TestCase):
         self.assertEqual((report["sweeps"], report["duration_s"], report["occupied_buckets"]), (3, 90.0, 1))
         self.assertEqual(report["stopped_reason"], "stopped")
         lines = survey.report_csv(report).splitlines()
-        self.assertEqual(lines[0], "freq_mhz,duty_pct,active_sweeps,bursts,mean_peak_db,max_db")
+        self.assertEqual(lines[0], "freq_mhz,duty_pct,active_sweeps,bursts,mean_peak_db,max_db,protocol,confidence")
         self.assertEqual(lines[3].split(",")[:4], ["902.2500", "100.00", "3", "1"])
 
     def test_store_round_trip_list_delete_and_cap(self):
@@ -346,6 +348,114 @@ class SurveyTests(unittest.TestCase):
             self.assertFalse(store.delete(newest))
             (Path(tmp) / "surveys" / (newest + ".json")).write_text("{not json")
             self.assertIsNone(store.load(newest))
+
+
+class ProtocolTests(unittest.TestCase):
+    def test_default_slots_match_the_firmware(self):
+        # LongFast on US is the well-known 906.875 MHz (slot 20 of 104); verified against the firmware hash.
+        slots = {name: (centre, slot) for name, centre, _bw, slot in protocol.meshtastic_default_slots("US")}
+        self.assertEqual(slots["LongFast"], (906_875_000.0, 20))
+        self.assertEqual(protocol.djb2("LongFast") % 104, 19)
+
+    def test_default_slot_is_likely_meshtastic_and_names_the_slot(self):
+        r = protocol.classify("US", 906_878_000)
+        self.assertEqual((r["label"], r["confidence"]), ("meshtastic", "likely"))
+        self.assertIn("LongFast", r["evidence"][0])
+
+    def test_grid_only_match_is_a_guess_and_states_the_chance(self):
+        r = protocol.classify("US", 904_066_000)          # on the Meshtastic 125 kHz grid only, not a default slot
+        self.assertEqual(r["confidence"], "guess")
+        self.assertTrue(any("random frequencies" in e for e in r["evidence"]))
+
+    def test_lorawan_uplink_grid_in_us(self):
+        r = protocol.classify("US", 903_900_000)          # US915 channel 8; 25 kHz from any Meshtastic slot
+        self.assertEqual((r["label"], r["confidence"]), ("lorawan", "guess"))
+        self.assertIn("channel 8", r["evidence"][0])
+        self.assertNotEqual(protocol.classify("EU_868", 868_100_000)["label"], "lorawan")
+
+    def test_meshcore_preset_and_unknown(self):
+        r = protocol.classify("US", 910_525_000)
+        self.assertEqual((r["label"], r["confidence"]), ("meshcore", "likely"))
+        self.assertEqual(protocol.classify("US", 905_000_000)["label"], "unknown")
+
+    def test_confirmed_decode_beats_everything_and_majority_wins(self):
+        r = protocol.classify("US", 910_525_000, confirmed={"meshtastic": 7, "meshcore": 2}, widths_hz=[900_000] * 5)
+        self.assertEqual((r["label"], r["confidence"]), ("meshtastic", "confirmed"))
+        self.assertIn("also decoded", r["evidence"][1])
+
+    def test_wideband_needs_several_wide_samples(self):
+        self.assertEqual(protocol.classify("US", 906_875_000, widths_hz=[900_000] * 3)["label"], "wideband")
+        self.assertEqual(protocol.classify("US", 906_875_000, widths_hz=[900_000] * 2)["label"], "meshtastic")
+
+    def test_known_channel_labels_neighbouring_entries(self):
+        known = (906_375_000.0, 250_000.0, "meshtastic", 40)
+        near = protocol.classify("US", 906_250_000, known=known)
+        self.assertEqual((near["label"], near["confidence"]), ("meshtastic", "likely"))
+        self.assertNotEqual(protocol.classify("US", 907_000_000, known=known)["evidence"][0][:6], "inside")
+        # a wideband interferer on top of the channel is still wideband
+        self.assertEqual(protocol.classify("US", 906_375_000, widths_hz=[1_200_000] * 4, known=known)["label"],
+                         "wideband")
+
+    def test_legacy_entries_are_capped_at_guess(self):
+        self.assertEqual(protocol.classify("US", 906_875_000, legacy=True)["confidence"], "guess")
+
+    def test_every_supported_region_has_a_grid_or_is_handled(self):
+        for region in bands.REGION_BANDS:
+            protocol.classify(region, bands.REGION_BANDS[region]["lo_hz"] + 100_000)
+
+
+class HistoryProtocolTests(unittest.TestCase):
+    def test_mean_frequency_widths_and_confirmations(self):
+        hist = history.ChannelHistory()
+        for k, f in enumerate((906_870_000, 906_880_000)):
+            hist.record("US", 906_875_000, 200_000, -40.0, 10.0 + k, f)
+        hist.note_confirmed("US", 906_890_000, "meshtastic", 20.0)    # lands in the neighbouring bucket
+        entries = hist.as_list()
+        self.assertEqual(len(entries), 1)
+        e = entries[0]
+        self.assertEqual((e["freq_sum"] / e["freq_n"], e["widths"], e["confirmed"]), (906_875_000.0, [200000, 200000], {"meshtastic": 1}))
+
+    def test_confirmation_without_a_burst_creates_an_entry_and_widths_are_capped(self):
+        hist = history.ChannelHistory()
+        hist.note_confirmed("US", 910_000_000, "meshcore", 5.0)
+        self.assertEqual(hist.as_list()[0]["confirmed"], {"meshcore": 1})
+        for k in range(40):
+            hist.record("US", 912_000_000, 100_000 + k, -50.0, float(k), 912_000_000)
+        widths = [e for e in hist.as_list() if e["freq_hz"] == 912_000_000][0]["widths"]
+        self.assertEqual(len(widths), history.MAX_WIDTHS)
+        self.assertEqual(widths[-1], 100_039)
+
+    def test_round_trip_keeps_protocol_fields_and_old_files_still_load(self):
+        hist = history.ChannelHistory()
+        hist.record("US", 906_875_000, 200_000, -40.0, 1.0, 906_875_000)
+        hist.note_confirmed("US", 906_875_000, "meshtastic", 2.0)
+        other = history.ChannelHistory()
+        other.loads(hist.dumps())
+        self.assertEqual(other.as_list(), hist.as_list())
+        old = ('{"version":1,"entries":[{"region":"US","freq_hz":906875000,"count":3,"first_seen":1.0,'
+               '"last_seen":2.0,"max_peak_db":-40.0,"max_width_hz":200000.0,"protocol":"unknown"}]}')
+        legacy = history.ChannelHistory()
+        legacy.loads(old)
+        e = legacy.as_list()[0]
+        self.assertEqual((e["freq_n"], e["widths"], e["confirmed"]), (0, [], {}))
+
+
+class SurveyProtocolTests(unittest.TestCase):
+    def test_channels_carry_a_protocol_guess_with_evidence(self):
+        acc = survey.SurveyAccumulator(902_000_000, 50_000.0, 8, 10.0)    # 902.0-902.4 MHz, 100 kHz buckets
+        acc.add_row([NOISE] * 8, 1.0)
+        acc.add_burst(902_150_000, 902_152_000, 120_000)
+        acc.note_confirmed(902_350_000, "meshcore")
+
+        def classify(ev):
+            return protocol.classify("US", ev["freq_hz"], widths_hz=ev["widths_hz"], confirmed=ev["confirmed"])
+        ch = acc.channels(classify)
+        self.assertEqual(ch[1]["protocol"], "unknown")
+        self.assertEqual(ch[1]["confidence"], "guess")
+        self.assertTrue(ch[1]["why"])
+        self.assertEqual((ch[3]["protocol"], ch[3]["confidence"]), ("meshcore", "confirmed"))
+        self.assertNotIn("protocol", acc.channels()[0])
+        self.assertIn("protocol,confidence", survey.report_csv({"channels": [dict(ch[3], duty=0.5)]}))
 
 
 class SurveyServiceTests(unittest.IsolatedAsyncioTestCase):
@@ -371,9 +481,9 @@ class SurveyServiceTests(unittest.IsolatedAsyncioTestCase):
         sys.modules.pop(PKG + ".service", None)
         cls._patch.stop()
 
-    def make(self, tmp):
+    def make(self, tmp, region="KR", radio=None):
         from unittest import mock
-        svc = self.service_mod.SpectrumService({"region": "KR"}, "KR", Path(tmp) / "meshpoint.db")
+        svc = self.service_mod.SpectrumService({"region": region}, region, Path(tmp) / "meshpoint.db", radio=radio)
 
         async def fake_start(band, bin_hz):
             svc._proc = mock.Mock(returncode=None, pid=1)
@@ -432,6 +542,45 @@ class SurveyServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(svc.running)
             self.assertIsNone(svc._survey_timer)
             self.assertEqual(svc.get_survey(svc.surveys()[0]["id"])["stopped_reason"], "completed")
+
+    async def test_a_decoded_packet_labels_its_channel_in_history_and_survey(self):
+        import tempfile
+        import types
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = self.make(tmp, region="US", radio=(906_375_000.0, 250_000.0))
+            await svc.begin_capture(mode="survey", label="rak")
+            n = svc._assembler.n_bins
+            lo, hi, step = 902_000_000, 928_000_000, 25_000.0
+            quiet = [NOISE] * n
+            burst = list(quiet)
+            first = int((906_250_000 - lo) // step)
+            for i in range(first, first + 10):
+                burst[i] = NOISE + 30
+            svc.correlator.settle_s = 1e6          # settle by hand below; rows reach the service one line late
+            for _ in range(6):
+                svc._handle_line(line(lo, hi, step, quiet))
+            meta = types.SimpleNamespace(frequency_mhz=906.375, bandwidth_khz=250.0, rssi=-80.0, snr=8.0,
+                                         spreading_factor=9, frequency_offset_hz=None)
+            svc._on_packet(types.SimpleNamespace(signal=meta, protocol=types.SimpleNamespace(value="meshtastic")))
+            for _ in range(3):
+                svc._handle_line(line(lo, hi, step, burst))
+            svc.correlator.settle_s = 0.0
+            svc._correlate(time.time(), [])
+            confirmed = [e for e in svc.history_list() if e["confirmed"]]
+            self.assertEqual(len(confirmed), 1)
+            self.assertEqual((confirmed[0]["protocol"], confirmed[0]["confidence"]), ("meshtastic", "confirmed"))
+            self.assertNotIn("freq_sum", confirmed[0])
+            # neighbouring entries from the same transmission are labelled from the concentrator's channel
+            others = [e for e in svc.history_list() if not e["confirmed"] and abs(e["freq_hz"] - 906_375_000) <= 125_000]
+            self.assertTrue(all(e["protocol"] == "meshtastic" for e in others))
+            live = svc.survey_status()
+            labelled = [c for c in live["channels"] if c.get("confidence") == "confirmed"]
+            self.assertEqual([c["protocol"] for c in labelled], ["meshtastic"])
+            await svc.end_capture()
+            report = svc.get_survey(svc.surveys()[0]["id"])
+            self.assertEqual(sum(1 for c in report["channels"] if c["protocol"] == "meshtastic"
+                                 and c["confidence"] == "confirmed"), 1)
+            self.assertIn("meshtastic,confirmed", svc.survey_csv(report["id"]))
 
     async def test_stop_before_any_sweep_saves_nothing(self):
         import tempfile

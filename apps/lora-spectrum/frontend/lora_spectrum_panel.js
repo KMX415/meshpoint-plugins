@@ -117,7 +117,9 @@
                 <section class="lsn-section">
                     <div class="panel">
                         <div class="panel__header">Frequencies seen</div>
-                        <div class="panel__body"><div data-lsp-history>Nothing recorded yet.</div></div>
+                        <div class="panel__body"><div data-lsp-history>Nothing recorded yet.</div>
+                            <div class="lsp-note">Hover a protocol for its evidence. "confirmed" means the concentrator
+                                decoded a packet there; "likely" and "guess" come from the channel plan only.</div></div>
                     </div>
                 </section>
             `;
@@ -265,10 +267,18 @@
                 .sort((a, b) => b.duty - a.duty).slice(0, 15);
             if (!top.length) return '<div>No channel showed activity above the noise floor.</div>';
             return '<table class="lsp-table"><tr><th>MHz</th><th>Duty %</th><th>Bursts</th>'
-                + '<th>Mean peak dB</th><th>Max dB</th></tr>'
+                + '<th>Mean peak dB</th><th>Max dB</th><th>Protocol</th></tr>'
                 + top.map((c) => `<tr><td>${this._mhz(c.freq_hz)}</td><td>${(c.duty * 100).toFixed(1)}</td>`
-                    + `<td>${c.bursts}</td><td>${c.mean_peak_db}</td><td>${c.max_db}</td></tr>`).join('')
+                    + `<td>${c.bursts}</td><td>${c.mean_peak_db}</td><td>${c.max_db}</td>`
+                    + `${this._protocolCell(c, c.why)}</tr>`).join('')
                 + '</table>';
+        }
+
+        _protocolCell(item, evidence) {
+            const why = (evidence || []).join('\n');
+            const tag = item.confidence === 'confirmed' ? '' : ` (${item.confidence})`;
+            return `<td class="lsp-proto lsp-proto--${this._esc(item.confidence)}" title="${this._esc(why)}">`
+                + `${this._esc(item.protocol)}${this._esc(tag)}</td>`;
         }
 
         _metaLine(meta) {
@@ -354,9 +364,10 @@
             const el = this._q('[data-lsp-history]');
             if (!channels.length) { el.textContent = 'Nothing recorded yet.'; return; }
             el.innerHTML = '<table class="lsp-table"><tr><th>MHz</th><th>Region</th><th>Bursts</th><th>Last seen</th><th>Protocol</th></tr>'
-                + channels.slice(0, 100).map((c) => `<tr><td>${this._mhz(c.freq_hz)}</td><td>${this._esc(c.region)}</td>`
+                + channels.slice(0, 100).map((c) => `<tr><td>${this._mhz(c.mean_freq_hz || c.freq_hz)}</td>`
+                    + `<td>${this._esc(c.region)}</td>`
                     + `<td>${c.count}</td><td>${this._esc(new Date(c.last_seen * 1000).toLocaleString())}</td>`
-                    + `<td>${this._esc(c.protocol)}</td></tr>`).join('')
+                    + `${this._protocolCell(c, c.evidence)}</tr>`).join('')
                 + '</table>';
         }
 
