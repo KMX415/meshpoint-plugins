@@ -61,14 +61,14 @@
       "id": "lora-spectrum",
       "kind": "app",
       "path": "apps/lora-spectrum",
-      "version": "0.2.6",
+      "version": "0.3.0",
       "meshpoint_api": 1,
       "provides": [
         "service",
         "routes",
         "hook"
       ],
-      "description": "Experimental wideband LoRa spectrum sweep for the configured region: waterfall, burst detection, and a history of active frequencies via rtl_power",
+      "description": "Experimental wideband LoRa spectrum sweep for the configured region: waterfall, burst detection, a history of active frequencies, and timed occupancy surveys via rtl_power",
       "author": "recidivist (parheliatech)",
       "homepage": "https://github.com/KMX415/meshpoint-plugins",
       "has_setup": false,

@@ -22,6 +22,30 @@ validated on RF hardware.
 - Keep the dongle's antenna away from the Meshpoint's own transmit antenna; a nearby
   27 dBm transmitter can overload the RTL-SDR front end.
 
+## Survey mode
+
+Choose **Survey (occupancy report)** on the tab to run a sweep that also tallies, per
+100 kHz channel, how much of the time energy was present. Optionally set a duration (1 minute
+to 7 days); with no duration it runs until you press Stop. Label, location, antenna and notes
+are stored with the report so surveys from different sites can be compared.
+
+For each channel the report records:
+
+- **Duty**: the share of sweeps in which the channel's peak power was at least `threshold_db`
+  above that sweep's median (the noise floor). A steady carrier counts as occupied.
+- **Bursts**: new bursts the detector flagged in the channel.
+- **Mean peak / max dB**: the channel's per-sweep peak power, averaged and maximised.
+
+Duty is a count of sweep snapshots, **not airtime**. A short burst between visits to a
+hop is missed, so on wide bands (US 915) duty understates how busy a channel is. Compare
+surveys taken with the same region, sweep time and gain.
+
+A finished survey is saved as JSON in `lora-spectrum/surveys/` next to the history file (the
+newest 50 are kept) and can be downloaded as JSON or CSV from the tab. A survey that is stopped
+or whose `rtl_power` dies keeps what it gathered, marked `stopped` or `error`; one that reaches its
+duration is marked `completed`. A survey stopped before its first full sweep saves nothing. Surveys
+do not resume after a Meshpoint restart.
+
 ## Requirements
 
 - An RTL-SDR dongle and the `rtl-sdr` package (`rtl_power`). Setup does not run
@@ -56,7 +80,12 @@ All routes are under `/api/lora-spectrum` and use the dashboard's authentication
 | `GET /waterfall?since=N` | Waterfall rows newer than sequence N (max-pooled to 512 columns, integer dB) |
 | `GET /events?limit=N` | Most recent new bursts |
 | `GET /history` | Frequencies seen, with counts and first/last seen |
-| `POST /start` | Begin sweeping (optional settings in the JSON body) |
+| `POST /start` | Begin sweeping (optional settings in the JSON body). `mode` is `sweep`, `calibrate` or `survey`; survey also takes `duration_min` (1-10080), `label`, `location`, `antenna`, `notes` |
+| `GET /survey/current` | Live tally while a survey runs, or the last finished report |
+| `GET /surveys` | Saved surveys, newest first |
+| `GET /surveys/{id}` | One saved report (JSON) |
+| `GET /surveys/{id}/csv` | The same as CSV, one row per channel |
+| `DELETE /surveys/{id}` | Delete a saved survey (administrator) |
 | `POST /stop` | Stop and release the dongle |
 | `POST /clear` | Clear waterfall, events and history |
 

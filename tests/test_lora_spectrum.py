@@ -26,6 +26,7 @@ bands = importlib.import_module(PKG + ".bands")
 history = importlib.import_module(PKG + ".history")
 settings = importlib.import_module(PKG + ".settings")
 sweep = importlib.import_module(PKG + ".sweep")
+survey = importlib.import_module(PKG + ".survey")
 
 NOISE = -60.0
 
@@ -243,6 +244,214 @@ class SettingsTests(unittest.TestCase):
             self.assertLess(band["lo_hz"], band["hi_hz"], key)
             # The RTL-SDR tuner covers 24-1766 MHz.
             self.assertTrue(24_000_000 <= band["lo_hz"] and band["hi_hz"] <= 1_766_000_000, key)
+
+
+class SurveyTests(unittest.TestCase):
+    def acc(self, n_bins=8, bin_hz=50_000.0, threshold=10.0):
+        # 8 bins of 50 kHz from 902.0 MHz, 100 kHz buckets -> 4 buckets
+        return survey.SurveyAccumulator(902_000_000, bin_hz, n_bins, threshold)
+
+    def test_duty_counts_sweeps_with_energy_over_the_floor(self):
+        acc = self.acc()
+        quiet = [NOISE] * 8
+        busy = [NOISE] * 8
+        busy[2] = busy[3] = NOISE + 20        # bucket 1
+        for k, row in enumerate([quiet, busy, busy, quiet]):
+            acc.add_row(row, 100.0 + k)
+        ch = acc.channels()
+        self.assertEqual(len(ch), 4)
+        self.assertEqual(ch[1]["active_sweeps"], 2)
+        self.assertEqual(ch[1]["duty"], 0.5)
+        self.assertEqual(ch[1]["freq_hz"], 902_150_000)
+        self.assertEqual(ch[1]["max_db"], NOISE + 20)
+        self.assertEqual(ch[0]["active_sweeps"], 0)
+        self.assertEqual((acc.first_at, acc.last_at), (100.0, 103.0))
+
+    def test_below_threshold_is_not_active(self):
+        acc = self.acc(threshold=10.0)
+        row = [NOISE] * 8
+        row[0] = NOISE + 9
+        acc.add_row(row, 1.0)
+        self.assertEqual(acc.channels()[0]["active_sweeps"], 0)
+
+    def test_bursts_land_in_their_bucket_and_out_of_band_is_ignored(self):
+        acc = self.acc()
+        acc.add_row([NOISE] * 8, 1.0)
+        acc.add_burst(902_310_000)
+        acc.add_burst(902_320_000)
+        acc.add_burst(950_000_000)
+        acc.add_burst(901_000_000)
+        self.assertEqual([c["bursts"] for c in acc.channels()], [0, 0, 0, 2])
+
+    def test_wrong_row_length_is_rejected(self):
+        with self.assertRaises(ValueError):
+            self.acc().add_row([NOISE] * 7, 1.0)
+
+    def test_no_sweeps_means_no_channels(self):
+        acc = self.acc()
+        self.assertEqual(acc.channels(), [])
+        self.assertIsNone(acc.noise_floor()["median_db"])
+
+    def test_meta_is_trimmed_capped_and_stripped_of_control_characters(self):
+        meta = survey.build_meta(label="  roof\x00 mast ", notes="x" * 5000, location=None, antenna=7)
+        self.assertEqual(meta.label, "roof mast")
+        self.assertEqual(len(meta.notes), 1000)
+        self.assertEqual((meta.location, meta.antenna), ("", ""))
+
+    def test_duration_validation(self):
+        self.assertIsNone(survey.validate_duration(None))
+        self.assertEqual(survey.validate_duration(30), 30.0)
+        for bad in (0, 0.5, survey.MAX_SURVEY_MINUTES + 1, True, "5", float("nan")):
+            with self.assertRaises(ValueError):
+                survey.validate_duration(bad)
+
+    def test_id_format_guards_against_path_tricks(self):
+        self.assertTrue(survey.is_valid_id(survey.make_id(1_700_000_000)))
+        for bad in ("../x", "survey-1", "survey-20261010T000000Z/../a", "", None, "survey-20261010T000000Z.json"):
+            self.assertFalse(survey.is_valid_id(bad))
+
+    def report(self, ts=1_700_000_000, sweeps=3):
+        acc = self.acc()
+        for k in range(sweeps):
+            row = [NOISE] * 8
+            row[4] = NOISE + 25
+            acc.add_row(row, ts + k)
+        acc.add_burst(902_210_000)
+        return survey.build_report(
+            acc, survey_id=survey.make_id(ts), meta=survey.build_meta(label="site A"), region="US",
+            band={"name": "US 915", "lo_hz": 902_000_000, "hi_hz": 902_400_000}, settings={"region": "US"},
+            started_at=ts, ended_at=ts + 90, requested_s=120.0, reason="stopped")
+
+    def test_report_contents_and_csv(self):
+        report = self.report()
+        self.assertEqual((report["sweeps"], report["duration_s"], report["occupied_buckets"]), (3, 90.0, 1))
+        self.assertEqual(report["stopped_reason"], "stopped")
+        lines = survey.report_csv(report).splitlines()
+        self.assertEqual(lines[0], "freq_mhz,duty_pct,active_sweeps,bursts,mean_peak_db,max_db")
+        self.assertEqual(lines[3].split(",")[:4], ["902.2500", "100.00", "3", "1"])
+
+    def test_store_round_trip_list_delete_and_cap(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            store = survey.SurveyStore(Path(tmp) / "surveys", max_saved=2)
+            for k in range(3):
+                store.save(self.report(ts=1_700_000_000 + k * 100))
+            listed = store.list()
+            self.assertEqual(len(listed), 2)
+            self.assertGreater(listed[0]["started_at"], listed[1]["started_at"])
+            newest = listed[0]["id"]
+            self.assertEqual(store.load(newest)["meta"]["label"], "site A")
+            self.assertIsNone(store.load("../etc/passwd"))
+            self.assertTrue(store.delete(newest))
+            self.assertFalse(store.delete(newest))
+            (Path(tmp) / "surveys" / (newest + ".json")).write_text("{not json")
+            self.assertIsNone(store.load(newest))
+
+
+class SurveyServiceTests(unittest.IsolatedAsyncioTestCase):
+    """Drive SpectrumService survey mode with rtl_power faked out and the SDR registry stubbed."""
+
+    @classmethod
+    def setUpClass(cls):
+        import types
+        from unittest import mock
+        registry = types.SimpleNamespace(
+            claim=lambda owner: None, release=lambda owner: None, current_owner=lambda: None)
+        src = types.ModuleType("src")
+        audio = types.ModuleType("src.audio")
+        audio.sdr_registry = registry
+        src.audio = audio
+        cls._patch = mock.patch.dict(sys.modules, {"src": src, "src.audio": audio})
+        cls._patch.start()
+        sys.modules.pop(PKG + ".service", None)
+        cls.service_mod = importlib.import_module(PKG + ".service")
+
+    @classmethod
+    def tearDownClass(cls):
+        sys.modules.pop(PKG + ".service", None)
+        cls._patch.stop()
+
+    def make(self, tmp):
+        from unittest import mock
+        svc = self.service_mod.SpectrumService({"region": "KR"}, "KR", Path(tmp) / "meshpoint.db")
+
+        async def fake_start(band, bin_hz):
+            svc._proc = mock.Mock(returncode=None, pid=1)
+            svc._proc.wait = mock.AsyncMock()
+        svc._start_retrying = fake_start
+        patcher = mock.patch.object(self.service_mod.shutil, "which", return_value="/usr/bin/rtl_power")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        killer = mock.patch.object(self.service_mod.os, "killpg")
+        killer.start()
+        self.addCleanup(killer.stop)
+        return svc
+
+    def feed(self, svc, sweeps, burst_at=None):
+        lo, hi = 920_000_000, 923_000_000
+        n = svc._assembler.n_bins
+        for k in range(sweeps):
+            powers = [NOISE] * n
+            if burst_at is not None and k >= 2:
+                for i in range(burst_at, burst_at + 4):
+                    powers[i] = NOISE + 25
+            svc._handle_line(line(lo, hi, (hi - lo) / n, powers))
+
+    async def test_manual_stop_saves_a_report_with_metadata(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = self.make(tmp)
+            await svc.begin_capture(mode="survey", label="Roof", antenna="5 dBi", ppm=3)
+            self.assertEqual(svc.status()["mode"], "survey")
+            self.feed(svc, 6, burst_at=40)
+            live = svc.survey_status()
+            self.assertEqual((live["running"], live["sweeps"], live["meta"]["label"]), (True, 5, "Roof"))    # a row completes when the next sweep starts
+            await svc.end_capture()
+            listed = svc.surveys()
+            self.assertEqual(len(listed), 1)
+            report = svc.get_survey(listed[0]["id"])
+            self.assertEqual(report["stopped_reason"], "stopped")
+            self.assertEqual((report["sweeps"], report["meta"]["antenna"], report["settings"]["ppm"]), (5, "5 dBi", 3))
+            self.assertGreater(report["occupied_buckets"], 0)
+            self.assertIn("freq_mhz", svc.survey_csv(report["id"]))
+            self.assertFalse(svc.survey_status()["running"])
+            self.assertTrue(svc.delete_survey(report["id"]))
+            self.assertEqual(svc.surveys(), [])
+
+    async def test_duration_ends_the_survey_by_itself(self):
+        import asyncio
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = self.make(tmp)
+            await svc.begin_capture(mode="survey", duration_min=1)
+            self.assertIsNotNone(svc._survey_timer)
+            svc._survey_timer.cancel()                    # swap the 60 s timer for a short one
+            svc._survey_timer = asyncio.create_task(svc._survey_countdown(0.05))
+            self.feed(svc, 4)
+            await asyncio.sleep(0.3)
+            self.assertFalse(svc.running)
+            self.assertIsNone(svc._survey_timer)
+            self.assertEqual(svc.get_survey(svc.surveys()[0]["id"])["stopped_reason"], "completed")
+
+    async def test_stop_before_any_sweep_saves_nothing(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = self.make(tmp)
+            await svc.begin_capture(mode="survey")
+            await svc.end_capture()
+            self.assertEqual(svc.surveys(), [])
+
+    async def test_bad_duration_is_rejected_and_other_modes_make_no_survey(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            svc = self.make(tmp)
+            with self.assertRaises(ValueError):
+                await svc.begin_capture(mode="survey", duration_min=0)
+            self.assertFalse(svc.running)
+            await svc.begin_capture(mode="sweep", duration_min=5)
+            self.feed(svc, 3)
+            await svc.end_capture()
+            self.assertEqual(svc.surveys(), [])
 
 
 if __name__ == "__main__":
