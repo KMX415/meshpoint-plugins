@@ -61,7 +61,7 @@
       "id": "lora-spectrum",
       "kind": "app",
       "path": "apps/lora-spectrum",
-      "version": "0.4.1",
+      "version": "0.4.2",
       "meshpoint_api": 1,
       "provides": [
         "service",
