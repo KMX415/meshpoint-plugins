@@ -28,6 +28,7 @@ from src.audio import sdr_registry
 from .bands import band_for, band_list
 from .correlate import BurstObs, Correlator, PacketObs
 from .history import ChannelHistory
+from .protocol import LABELS, classify as classify_channel
 from .settings import SpectrumSettings, build_settings
 from .survey import (
     SurveyAccumulator, SurveyStore, build_meta, build_report, is_valid_id, make_id, report_csv, summarize,
@@ -62,6 +63,12 @@ def _optional_float(value) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value)
+
+
+def _protocol_name(value) -> Optional[str]:
+    """The concentrator's protocol for a packet as a lower-case name ("meshtastic"), or None."""
+    name = getattr(value, "value", value)
+    return name.lower() if isinstance(name, str) else None
 
 
 class SpectrumService:
@@ -141,6 +148,7 @@ class SpectrumService:
                 bw_hz=float(meta.bandwidth_khz) * 1e3, rssi=meta.rssi, snr=meta.snr,
                 sf=int(meta.spreading_factor),
                 freq_offset_hz=_optional_float(getattr(meta, "frequency_offset_hz", None)),
+                protocol=_protocol_name(getattr(packet, "protocol", None)),
             ))
         except (TypeError, ValueError):
             return
@@ -242,7 +250,8 @@ class SpectrumService:
                 "running": self.running, "id": info["id"], "meta": info["meta"].as_dict(),
                 "started_at": info["started_at"], "requested_duration_s": info["requested_s"],
                 "elapsed_s": round(time.time() - info["started_at"], 1), "sweeps": acc.sweeps,
-                "channels": acc.channels(), "noise_floor": acc.noise_floor(),
+                "channels": acc.channels(self._survey_classifier(info["region"])),
+                "noise_floor": acc.noise_floor(),
             }
         return {"running": False, "last": self._last_report}
 
@@ -275,7 +284,7 @@ class SpectrumService:
         report = build_report(
             acc, survey_id=info["id"], meta=info["meta"], region=info["region"], band=info["band"],
             settings=info["settings"], started_at=info["started_at"], ended_at=time.time(),
-            requested_s=info["requested_s"], reason=reason,
+            requested_s=info["requested_s"], reason=reason, classify=self._survey_classifier(info["region"]),
         )
         self._last_report = report
         if self._survey_store is not None:
@@ -328,7 +337,20 @@ class SpectrumService:
         return list(self.events)[-limit:][::-1]
 
     def history_list(self) -> list:
-        return self.history.as_list()
+        """History entries with the protocol guess and its evidence worked out from what was recorded."""
+        entries = self.history.as_list()
+        known = self._known_channel(entries)
+        out = []
+        for entry in entries:
+            has_mean = entry.get("freq_n", 0) > 0
+            freq = entry["freq_sum"] / entry["freq_n"] if has_mean else float(entry["freq_hz"])
+            result = classify_channel(entry["region"], freq, widths_hz=entry.get("widths", []),
+                                      confirmed=entry.get("confirmed", {}), legacy=not has_mean, known=known)
+            shown = {k: v for k, v in entry.items() if k not in ("freq_sum", "freq_n", "widths")}
+            shown.update({"mean_freq_hz": int(freq), "protocol": result["label"],
+                          "confidence": result["confidence"], "evidence": result["evidence"]})
+            out.append(shown)
+        return out
 
     @staticmethod
     def bands() -> list:
@@ -458,9 +480,10 @@ class SpectrumService:
         self._correlate(now, new_bursts)
         ppm = self.correlator.ppm_estimate()["ppm"]
         for em in new_bursts:
-            if self._survey is not None:
-                self._survey.add_burst(em.center_hz)
             centroid = em.centroid_hz or em.center_hz
+            best_hz = centroid if ppm is None else centroid * (1 - ppm * 1e-6)
+            if self._survey is not None:
+                self._survey.add_burst(em.center_hz, best_hz, em.core_width_hz or em.width_hz)
             self.events.append({
                 "t": now, "region": region, "freq_hz": int(em.center_hz), "width_hz": int(em.width_hz),
                 "peak_db": round(em.peak_db, 1), "snr_db": round(em.snr_db, 1), "protocol": "unknown",
@@ -468,7 +491,7 @@ class SpectrumService:
                 "freq_corrected_hz": None if ppm is None else int(centroid * (1 - ppm * 1e-6)),
             })
             if self._mode != "calibrate":
-                self.history.record(region, em.center_hz, em.width_hz, em.peak_db, now)
+                self.history.record(region, em.center_hz, em.core_width_hz or em.width_hz, em.peak_db, now, best_hz)
                 self._dirty = True
         self._save_history()
 
@@ -523,8 +546,51 @@ class SpectrumService:
                 mid_hz=em.mid_hz, core_width_hz=em.core_width_hz, accepted=self._accepts(em),
             ))
         self.correlator.settle(now)
+        self._confirm_matches(now)
         self._write_match_log()
         self._log_calibration()
+
+    def _confirm_matches(self, now: float) -> None:
+        """A burst the concentrator also decoded labels its channel with the decoded protocol."""
+        matches = self.correlator.drain_matches()
+        if self._mode == "calibrate":
+            return
+        region = self.settings.region
+        for packet, burst in matches:
+            if packet.protocol not in LABELS:
+                continue
+            self.history.note_confirmed(region, burst.freq_hz, packet.protocol, now)
+            if self._survey is not None:
+                self._survey.note_confirmed(burst.freq_hz, packet.protocol)
+            self._dirty = True
+
+    def _known_channel(self, entries=None) -> Optional[tuple]:
+        """The concentrator's own channel with the protocol it has decoded there, or None."""
+        if self._radio is None:
+            return None
+        centre, bandwidth = self._radio
+        counts: dict = {}
+        for entry in (self.history.as_list() if entries is None else entries):
+            if abs(entry["freq_hz"] - centre) <= bandwidth / 2 + self.history.resolution_hz:
+                for proto, n in entry.get("confirmed", {}).items():
+                    counts[proto] = counts.get(proto, 0) + n
+        counts = {k: v for k, v in counts.items() if k in LABELS and v}
+        if not counts:
+            return None
+        label = max(counts, key=counts.get)
+        return (centre, bandwidth, label, counts[label])
+
+    def _survey_classifier(self, region: str):
+        known = self._known_channel()
+
+        def classify(evidence: dict) -> dict:
+            freq = evidence["freq_hz"]
+            if freq is None and not evidence["confirmed"]:
+                return {"label": "unknown", "confidence": "guess", "candidates": [], "evidence": [
+                    "energy with no discrete burst located here (steady, or too short for the sweep to separate)"]}
+            return classify_channel(region, freq, widths_hz=evidence["widths_hz"], confirmed=evidence["confirmed"],
+                                    legacy=evidence["spread_hz"] > 60_000.0, known=known)
+        return classify
 
     def _write_match_log(self) -> None:
         """Append each settled packet's outcome to matches.jsonl (capped) for offline analysis."""

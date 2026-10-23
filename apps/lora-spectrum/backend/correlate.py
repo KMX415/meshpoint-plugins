@@ -44,6 +44,7 @@ class PacketObs:
     snr: Optional[float] = None
     sf: int = 0
     freq_offset_hz: Optional[float] = None    # concentrator's measured transmitter offset
+    protocol: Optional[str] = None            # "meshtastic" / "meshcore" as the concentrator decoded it
 
 
 @dataclass(frozen=True)
@@ -102,6 +103,7 @@ class Correlator:
         self._offsets: "deque[tuple]" = deque(maxlen=MAX_PPM_SAMPLES)
         self._ref_offsets: "deque[tuple]" = deque(maxlen=MAX_PPM_SAMPLES)
         self._records: "deque[dict]" = deque(maxlen=MAX_RECORDS)
+        self._matches: list = []
         self.settled = 0
         self.channel_samples = 0
         # Sweep mode estimates ppm from packet matches; calibrate mode from channel bursts.
@@ -163,6 +165,7 @@ class Correlator:
                   "rssi": packet.rssi, "snr": packet.snr, "hit": best is not None}
         if best is not None:
             burst = best[1]
+            self._matches.append((packet, burst))
             self._claimed.add(id(burst))
             self._hits[key] = self._hits.get(key, 0) + 1
             record.update({"bf": int(burst.freq_hz), "bwid": int(burst.width_hz),
@@ -212,6 +215,11 @@ class Correlator:
             "off": int(em_mid_hz - nominal_hz) if em_mid_hz else None, "snr": round(snr_db, 1),
             "w": int(width_hz), "core": int(core_width_hz), "ok": accepted,
         })
+
+    def drain_matches(self) -> list:
+        """``(packet, burst)`` pairs matched since the last call, for labelling the burst's channel."""
+        out, self._matches = self._matches, []
+        return out
 
     def drain_records(self) -> list:
         """Per-packet outcomes since the last call (for the diagnostic file)."""

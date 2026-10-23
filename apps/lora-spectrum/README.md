@@ -14,13 +14,39 @@ validated on RF hardware.
   table the concentrator uses) with `rtl_power`.
 - Flags spans of power above a slow per-bin baseline as bursts, and records each new
   burst's centre frequency, width, peak level and SNR.
-- It **does not identify protocols yet.** Every entry is `unknown`: a burst is only
-  energy, not proof it is LoRa, Meshtastic or MeshCore.
+- It **cannot decode anything.** A sweep is power against frequency. The protocol column is
+  evidence-based (see *Protocol labels*), and most entries are a guess.
 - An RTL-SDR sees about 2.4 MHz at a time, so wide bands are swept in hops. A burst
   shorter than the time spent away from its hop can be missed. Narrow bands (IN, KR,
   EU_868) are covered far better than US 915.
 - Keep the dongle's antenna away from the Meshpoint's own transmit antenna; a nearby
   27 dBm transmitter can overload the RTL-SDR front end.
+
+## Protocol labels
+
+The history table, the survey report and the CSV carry a protocol, a confidence and the evidence
+behind it (hover the protocol on the tab). Labels: `meshtastic`, `meshcore`, `lorawan`, `wideband`
+and `unknown`. Confidence is:
+
+- **confirmed**: the concentrator decoded a packet (its own Meshtastic or MeshCore decode) that
+  this plugin matched to a burst on that channel.
+- **likely**: the channel is inside the concentrator's own channel, where it has decoded packets, or its frequency is
+  a specific Meshtastic default slot (a default-named channel hashes its preset name to a slot) or a
+  published MeshCore preset, within 10 kHz, with nothing else fitting. The same goes for
+  `wideband`, which means the median burst width exceeds 700 kHz, wider than any LoRa channel.
+- **guess**: only a grid position fits (any Meshtastic slot at 125/250/500 kHz, or a US915 LoRaWAN
+  uplink channel), or several plans fit. The evidence states roughly how many random frequencies would
+  also match, from about 1% to 16% depending on the grid.
+
+What this does **not** do: it does not tell FSK, 802.15.4g or "other LoRa" from noise, and it does
+not use burst width to pick a LoRa bandwidth. Measured on a real Meshpoint, 250 kHz packets matched to
+sweep bursts had a median measured width of about 75-115 kHz, so width is not a reliable
+bandwidth cue. Those need IQ capture or a decode and are not assigned yet. Entries saved before this version
+only know their 25 kHz bucket and are capped at `guess`.
+
+Channel plans come from the Meshtastic firmware (`RadioInterface.cpp`, `MeshRadio.h`), The Things Network's
+US915 frequency plans (uplink channels 0-71) and MeshCore's FAQ and `radio_presets.md` (US 910.525 MHz;
+AU 916.575 and NZ 917.375 MHz, all 62.5 kHz). MeshCore presets are suggestions, not requirements.
 
 ## Survey mode
 
@@ -35,6 +61,7 @@ For each channel the report records:
   above that sweep's median (the noise floor). A steady carrier counts as occupied.
 - **Bursts**: new bursts the detector flagged in the channel.
 - **Mean peak / max dB**: the channel's per-sweep peak power, averaged and maximised.
+- **Protocol / confidence**: see *Protocol labels*. A channel with energy but no located burst is `unknown`.
 
 Duty is a count of sweep snapshots, **not airtime**. A short burst between visits to a
 hop is missed, so on wide bands (US 915) duty understates how busy a channel is. Compare
