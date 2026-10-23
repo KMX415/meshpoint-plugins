@@ -29,6 +29,10 @@ from .bands import band_for, band_list
 from .correlate import BurstObs, Correlator, PacketObs
 from .history import ChannelHistory
 from .settings import SpectrumSettings, build_settings
+from .survey import (
+    SurveyAccumulator, SurveyStore, build_meta, build_report, is_valid_id, make_id, report_csv, summarize,
+    validate_duration,
+)
 from .sweep import BurstDetector, SweepAssembler, downsample_max, parse_rtl_power_line
 
 logger = logging.getLogger(__name__)
@@ -74,9 +78,11 @@ class SpectrumService:
         self._active_band: Optional[dict] = None
         self._history_path: Optional[Path] = None
         self._match_log_path: Optional[Path] = None
+        self._survey_store: Optional[SurveyStore] = None
         if database_path:
             self._history_path = Path(database_path).resolve().parent / "lora-spectrum" / "history.json"
             self._match_log_path = self._history_path.with_name("matches.jsonl")
+            self._survey_store = SurveyStore(self._history_path.with_name("surveys"))
         self.history = ChannelHistory()
         self._load_history()
         self._proc: Optional[asyncio.subprocess.Process] = None
@@ -96,6 +102,10 @@ class SpectrumService:
         self.correlator = Correlator()
         self._pending_packets: "deque[PacketObs]" = deque(maxlen=_MAX_PENDING_PACKETS)
         self._pipeline_attached = False
+        self._survey: Optional[SurveyAccumulator] = None
+        self._survey_info: Optional[dict] = None
+        self._survey_timer: Optional[asyncio.Task] = None
+        self._last_report: Optional[dict] = None
         self._cal_logged_ppm: Optional[float] = None
         self._cal_logged_at = 0.0
         self._cal_logged_settled = 0
@@ -141,15 +151,20 @@ class SpectrumService:
     def running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
 
-    async def begin_capture(self, mode=None, **overrides) -> None:
+    async def begin_capture(self, mode=None, duration_min=None, label=None, location=None, antenna=None,
+                            notes=None, **overrides) -> None:
         """Raises ValueError for bad settings, RuntimeError if rtl_power is missing,
         the dongle is claimed elsewhere, or the receiver will not start.
 
         ``mode`` is ``"sweep"`` (the whole region band, hopping) or ``"calibrate"`` (one hop parked
-        on the concentrator's channel, to measure the dongle's frequency error)."""
+        on the concentrator's channel, to measure the dongle's frequency error), or ``"survey"`` (a sweep
+        that also tallies per-channel occupancy into a report; ``duration_min`` ends it automatically,
+        ``None`` runs until stopped)."""
         mode = mode or "sweep"
-        if mode not in ("sweep", "calibrate"):
-            raise ValueError("mode must be sweep or calibrate")
+        if mode not in ("sweep", "calibrate", "survey"):
+            raise ValueError("mode must be sweep, calibrate or survey")
+        duration_min = validate_duration(duration_min) if mode == "survey" else None
+        meta = build_meta(label=label, location=location, antenna=antenna, notes=notes)
         if mode == "calibrate" and self._radio is None:
             raise ValueError("The concentrator channel is not known, so calibrate mode is unavailable")
         if shutil.which("rtl_power") is None:
@@ -177,17 +192,30 @@ class SpectrumService:
                 self._detector = BurstDetector(
                     self._assembler.n_bins, bin_hz, band["lo_hz"], threshold_db=self.settings.threshold_db,
                 )
+            self._survey = self._survey_info = None
+            if mode == "survey":
+                started = time.time()
+                self._survey = SurveyAccumulator(
+                    band["lo_hz"], bin_hz, self._assembler.n_bins, self.settings.threshold_db)
+                self._survey_info = {
+                    "id": make_id(started), "meta": meta, "region": self.settings.region, "band": dict(band),
+                    "settings": self.settings.as_dict(), "started_at": started,
+                    "requested_s": None if duration_min is None else duration_min * 60.0,
+                }
             if mode != self._mode:
                 self.reset_calibration()
             self._mode = mode
             self._active_band = dict(band)
-            self.correlator.ppm_from_matches = mode == "sweep"
+            self.correlator.ppm_from_matches = mode != "calibrate"
             sdr_registry.claim(_OWNER)
             try:
                 await self._start_retrying(band, bin_hz)
             except Exception:
                 sdr_registry.release(_OWNER)
+                self._survey = self._survey_info = None
                 raise
+            if self._survey_info and self._survey_info["requested_s"]:
+                self._survey_timer = asyncio.create_task(self._survey_countdown(self._survey_info["requested_s"]))
 
     async def end_capture(self) -> None:
         async with self._lock:
@@ -200,6 +228,61 @@ class SpectrumService:
         self.reset_calibration()
         self._dirty = True
         self._save_history(force=True)
+
+    async def _survey_countdown(self, seconds: float) -> None:
+        await asyncio.sleep(seconds)
+        async with self._lock:
+            await self._stop_locked("completed")
+
+    def survey_status(self) -> dict:
+        """Live progress while a survey runs; the last finished report's headline otherwise."""
+        info, acc = self._survey_info, self._survey
+        if info is not None and acc is not None:
+            return {
+                "running": self.running, "id": info["id"], "meta": info["meta"].as_dict(),
+                "started_at": info["started_at"], "requested_duration_s": info["requested_s"],
+                "elapsed_s": round(time.time() - info["started_at"], 1), "sweeps": acc.sweeps,
+                "channels": acc.channels(), "noise_floor": acc.noise_floor(),
+            }
+        return {"running": False, "last": self._last_report}
+
+    def surveys(self) -> list:
+        return self._survey_store.list() if self._survey_store else (
+            [] if self._last_report is None else [summarize(self._last_report)])
+
+    def get_survey(self, survey_id: str) -> Optional[dict]:
+        if self._last_report is not None and self._last_report["id"] == survey_id:
+            return self._last_report
+        return self._survey_store.load(survey_id) if self._survey_store else None
+
+    def survey_csv(self, survey_id: str) -> Optional[str]:
+        report = self.get_survey(survey_id)
+        return None if report is None else report_csv(report)
+
+    def delete_survey(self, survey_id: str) -> bool:
+        if not is_valid_id(survey_id):
+            return False
+        if self._last_report is not None and self._last_report["id"] == survey_id:
+            self._last_report = None
+        return self._survey_store.delete(survey_id) if self._survey_store else True
+
+    def _finalize_survey(self, reason: str) -> None:
+        """Turn the running tally into a saved report. Called once when capture stops."""
+        info, acc = self._survey_info, self._survey
+        self._survey = self._survey_info = None
+        if info is None or acc is None or acc.sweeps == 0:
+            return
+        report = build_report(
+            acc, survey_id=info["id"], meta=info["meta"], region=info["region"], band=info["band"],
+            settings=info["settings"], started_at=info["started_at"], ended_at=time.time(),
+            requested_s=info["requested_s"], reason=reason,
+        )
+        self._last_report = report
+        if self._survey_store is not None:
+            try:
+                self._survey_store.save(report)
+            except OSError:
+                logger.warning("lora-spectrum could not save survey %s", info["id"])
 
     def reset_calibration(self) -> None:
         self._cal_logged_ppm = None
@@ -289,7 +372,10 @@ class SpectrumService:
             await asyncio.sleep(_DEVICE_SETTLE_SECS)
         raise RuntimeError(last)
 
-    async def _stop_locked(self) -> None:
+    async def _stop_locked(self, reason: str = "stopped") -> None:
+        timer, self._survey_timer = self._survey_timer, None
+        if timer is not None and timer is not asyncio.current_task():
+            timer.cancel()
         proc, self._proc = self._proc, None
         if proc is not None and proc.returncode is None:
             try:
@@ -309,6 +395,7 @@ class SpectrumService:
         await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks = []
         sdr_registry.release(_OWNER)
+        self._finalize_survey(reason)
         self._save_history(force=True)
 
     async def _read_stdout(self, proc) -> None:
@@ -327,6 +414,10 @@ class SpectrumService:
             self._last_error = self._last_error or "rtl_power stopped unexpectedly"
             self._proc = None
             sdr_registry.release(_OWNER)
+            timer, self._survey_timer = self._survey_timer, None
+            if timer is not None:
+                timer.cancel()
+            self._finalize_survey("error")
             self._save_history(force=True)
 
     async def _read_stderr(self, proc) -> None:
@@ -355,6 +446,8 @@ class SpectrumService:
             return
         now = time.time()
         emissions, floor = self._detector.process(row)
+        if self._survey is not None:
+            self._survey.add_row(row, now)
         self._seq += 1
         self._sweeps += 1
         self._noise_floor = round(floor, 1)
@@ -365,6 +458,8 @@ class SpectrumService:
         self._correlate(now, new_bursts)
         ppm = self.correlator.ppm_estimate()["ppm"]
         for em in new_bursts:
+            if self._survey is not None:
+                self._survey.add_burst(em.center_hz)
             centroid = em.centroid_hz or em.center_hz
             self.events.append({
                 "t": now, "region": region, "freq_hz": int(em.center_hz), "width_hz": int(em.width_hz),
@@ -372,7 +467,7 @@ class SpectrumService:
                 "centroid_hz": int(centroid),
                 "freq_corrected_hz": None if ppm is None else int(centroid * (1 - ppm * 1e-6)),
             })
-            if self._mode == "sweep":
+            if self._mode != "calibrate":
                 self.history.record(region, em.center_hz, em.width_hz, em.peak_db, now)
                 self._dirty = True
         self._save_history()

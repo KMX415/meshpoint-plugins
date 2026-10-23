@@ -10,22 +10,29 @@ from __future__ import annotations
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from src.api.auth.dependencies import require_admin
 from src.api.auth.jwt_session import SessionClaims
 
 from .service import SpectrumService
+from .survey import is_valid_id
 
 
 class StartRequest(BaseModel):
-    mode: Optional[str] = Field(default=None, pattern="^(sweep|calibrate)$")
+    mode: Optional[str] = Field(default=None, pattern="^(sweep|calibrate|survey)$")
     region: Optional[str] = None
     interval_s: Optional[float] = Field(default=None, ge=0.5, le=60)
     gain_db: Optional[float] = Field(default=None, ge=0, le=50)
     bin_khz: Optional[float] = Field(default=None, ge=10, le=100)
     threshold_db: Optional[float] = Field(default=None, ge=3, le=30)
     ppm: Optional[int] = Field(default=None, ge=-100, le=100)
+    duration_min: Optional[float] = Field(default=None, ge=1, le=10080)
+    label: Optional[str] = Field(default=None, max_length=80)
+    location: Optional[str] = Field(default=None, max_length=120)
+    antenna: Optional[str] = Field(default=None, max_length=120)
+    notes: Optional[str] = Field(default=None, max_length=1000)
 
 
 router = APIRouter(prefix="/api/lora-spectrum", tags=["lora-spectrum"])
@@ -110,3 +117,37 @@ async def calibration_reset(_claims: SessionClaims = Depends(require_admin)):
     service = _svc()
     service.reset_calibration()
     return service.calibration()
+
+
+@router.get("/survey/current")
+async def survey_current():
+    return _svc().survey_status()
+
+
+@router.get("/surveys")
+async def surveys():
+    return {"surveys": _svc().surveys()}
+
+
+@router.get("/surveys/{survey_id}")
+async def survey_report(survey_id: str):
+    report = _svc().get_survey(survey_id) if is_valid_id(survey_id) else None
+    if report is None:
+        raise HTTPException(404, "Survey not found")
+    return report
+
+
+@router.get("/surveys/{survey_id}/csv")
+async def survey_report_csv(survey_id: str):
+    text = _svc().survey_csv(survey_id) if is_valid_id(survey_id) else None
+    if text is None:
+        raise HTTPException(404, "Survey not found")
+    return PlainTextResponse(text, media_type="text/csv", headers={
+        "Content-Disposition": 'attachment; filename="%s.csv"' % survey_id})
+
+
+@router.delete("/surveys/{survey_id}")
+async def survey_delete(survey_id: str, _claims: SessionClaims = Depends(require_admin)):
+    if not _svc().delete_survey(survey_id):
+        raise HTTPException(404, "Survey not found")
+    return {"deleted": survey_id}

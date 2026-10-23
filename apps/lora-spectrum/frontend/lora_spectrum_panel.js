@@ -51,7 +51,20 @@
                                 <select data-lsp-mode>
                                     <option value="sweep">Sweep the whole band</option>
                                     <option value="calibrate">Calibrate on the concentrator channel</option>
+                                    <option value="survey">Survey (occupancy report)</option>
                                 </select></label>
+                            <div class="lsp-survey-fields" data-lsp-survey-fields hidden>
+                                <label class="lsn-field">Duration (minutes, blank = until stopped)
+                                    <input type="number" min="1" max="10080" step="1" data-lsp-duration></label>
+                                <label class="lsn-field">Label
+                                    <input type="text" maxlength="80" data-lsp-label></label>
+                                <label class="lsn-field">Location
+                                    <input type="text" maxlength="120" data-lsp-location></label>
+                                <label class="lsn-field">Antenna
+                                    <input type="text" maxlength="120" data-lsp-antenna></label>
+                                <label class="lsn-field">Notes
+                                    <textarea maxlength="1000" rows="2" data-lsp-notes></textarea></label>
+                            </div>
                             <label class="lsn-field">Region
                                 <select data-lsp-region></select></label>
                             <label class="lsn-field">Sweep time (s)
@@ -74,6 +87,15 @@
                             <canvas class="lsp-waterfall" height="${HEIGHT}" data-lsp-canvas
                                 aria-label="LoRa band waterfall"></canvas>
                             <div class="lsp-axis"><span data-lsp-lo></span><span data-lsp-mid></span><span data-lsp-hi></span></div>
+                        </div>
+                    </div>
+                </section>
+                <section class="lsn-section">
+                    <div class="panel">
+                        <div class="panel__header">Survey</div>
+                        <div class="panel__body">
+                            <div data-lsp-survey>No survey run yet.</div>
+                            <div data-lsp-surveys></div>
                         </div>
                     </div>
                 </section>
@@ -106,6 +128,8 @@
             this._q('[data-lsp-stop]').addEventListener('click', () => this._post('/stop'));
             this._q('[data-lsp-clear]').addEventListener('click', () => this._post('/clear'));
             this._q('[data-lsp-cal-reset]').addEventListener('click', () => this._post('/calibration/reset'));
+            this._q('[data-lsp-mode]').addEventListener('change', () => this._syncMode());
+            this._q('[data-lsp-surveys]').addEventListener('click', (ev) => this._surveyAction(ev));
             this._canvas.addEventListener('mousemove', (ev) => this._hover(ev));
             this._canvas.addEventListener('mouseleave', () => { this._q('[data-lsp-hover]').textContent = ''; });
         }
@@ -160,10 +184,22 @@
             this._q('[data-lsp-error]').textContent = typeof text === 'string' ? text : JSON.stringify(text);
         }
 
+        _syncMode() {
+            this._q('[data-lsp-survey-fields]').hidden = this._q('[data-lsp-mode]').value !== 'survey';
+        }
+
         _start() {
             const num = (sel) => Number(this._q(sel).value);
+            const text = (sel) => this._q(sel).value.trim();
+            const survey = this._q('[data-lsp-mode]').value === 'survey';
+            const minutes = text('[data-lsp-duration]');
             this._seq = 0;
             this._post('/start', {
+                ...(survey ? {
+                    duration_min: minutes === '' ? null : Number(minutes),
+                    label: text('[data-lsp-label]'), location: text('[data-lsp-location]'),
+                    antenna: text('[data-lsp-antenna]'), notes: text('[data-lsp-notes]'),
+                } : {}),
                 mode: this._q('[data-lsp-mode]').value,
                 region: this._q('[data-lsp-region]').value,
                 interval_s: num('[data-lsp-interval]'),
@@ -175,10 +211,11 @@
         async _refreshSlow() {
             try {
                 if (!this._bandsLoaded) await this._loadBands();
-                const [status, events, history, cal] = await Promise.all([
+                const [status, events, history, cal, current, saved] = await Promise.all([
                     this._get('/status'), this._get('/events?limit=25'), this._get('/history'),
-                    this._get('/calibration')]);
+                    this._get('/calibration'), this._get('/survey/current'), this._get('/surveys')]);
                 this._renderStatus(status);
+                this._renderSurvey(current, saved.surveys);
                 this._renderCalibration(cal);
                 this._renderEvents(events.events);
                 this._renderHistory(history.channels);
@@ -195,8 +232,9 @@
         }
 
         _renderStatus(s) {
+            const verb = {calibrate: 'Calibrating', survey: 'Surveying'}[s.mode] || 'Sweeping';
             const text = s.running
-                ? `${s.mode === 'calibrate' ? 'Calibrating' : 'Sweeping'} ${s.band.name}: ${s.sweeps} sweeps, noise floor ${s.noise_floor_db ?? '--'} dB`
+                ? `${verb} ${s.band.name}: ${s.sweeps} sweeps, noise floor ${s.noise_floor_db ?? '--'} dB`
                 : (s.owner ? `Stopped (dongle in use by ${s.owner})` : 'Stopped');
             this._q('[data-lsp-status]').textContent = text;
             if (s.last_error) this._showError(s.last_error);
@@ -215,6 +253,70 @@
             this._q('[data-lsp-lo]').textContent = `${this._mhz(band.lo_hz)} MHz`;
             this._q('[data-lsp-mid]').textContent = `${this._mhz((band.lo_hz + band.hi_hz) / 2)}`;
             this._q('[data-lsp-hi]').textContent = `${this._mhz(band.hi_hz)} MHz`;
+        }
+
+        _duration(sec) {
+            const m = Math.round(sec / 60);
+            return m < 120 ? `${m} min` : `${(m / 60).toFixed(1)} h`;
+        }
+
+        _channelTable(channels) {
+            const top = channels.filter((c) => c.active_sweeps > 0)
+                .sort((a, b) => b.duty - a.duty).slice(0, 15);
+            if (!top.length) return '<div>No channel showed activity above the noise floor.</div>';
+            return '<table class="lsp-table"><tr><th>MHz</th><th>Duty %</th><th>Bursts</th>'
+                + '<th>Mean peak dB</th><th>Max dB</th></tr>'
+                + top.map((c) => `<tr><td>${this._mhz(c.freq_hz)}</td><td>${(c.duty * 100).toFixed(1)}</td>`
+                    + `<td>${c.bursts}</td><td>${c.mean_peak_db}</td><td>${c.max_db}</td></tr>`).join('')
+                + '</table>';
+        }
+
+        _metaLine(meta) {
+            return [meta.label, meta.location, meta.antenna].filter(Boolean).map((v) => this._esc(v)).join(' / ');
+        }
+
+        _renderSurvey(current, saved) {
+            const el = this._q('[data-lsp-survey]');
+            if (current.running) {
+                const total = current.requested_duration_s;
+                const left = total ? `, ${this._duration(Math.max(0, total - current.elapsed_s))} left` : '';
+                el.innerHTML = `<div>Running: ${this._duration(current.elapsed_s)} elapsed${left}, `
+                    + `${current.sweeps} sweeps. ${this._metaLine(current.meta)}</div>`
+                    + this._channelTable(current.channels)
+                    + '<div>Top channels so far, by share of sweeps with energy over the noise floor.</div>';
+            } else if (current.last) {
+                const r = current.last;
+                el.innerHTML = `<div>Last survey: ${this._esc(r.id)} (${this._esc(r.stopped_reason)}), `
+                    + `${this._duration(r.duration_s)}, ${r.sweeps} sweeps, ${r.occupied_buckets} channels with activity. `
+                    + `${this._metaLine(r.meta)}</div>` + this._channelTable(r.channels);
+            } else {
+                el.textContent = 'No survey run yet.';
+            }
+            const list = this._q('[data-lsp-surveys]');
+            list.innerHTML = saved.length
+                ? '<table class="lsp-table"><tr><th>Started</th><th>Label</th><th>Length</th><th>Sweeps</th>'
+                    + '<th>Active</th><th></th></tr>'
+                    + saved.map((r) => `<tr><td>${this._esc(new Date(r.started_at * 1000).toLocaleString())}</td>`
+                        + `<td>${this._esc(r.label)}</td><td>${this._duration(r.duration_s)}</td>`
+                        + `<td>${r.sweeps}</td><td>${r.occupied_buckets}</td><td>`
+                        + `<a href="${API}/surveys/${encodeURIComponent(r.id)}/csv">CSV</a> `
+                        + `<a href="${API}/surveys/${encodeURIComponent(r.id)}" target="_blank" rel="noopener">JSON</a> `
+                        + `<button class="terminal-button" type="button" data-lsp-del="${this._esc(r.id)}">Delete</button>`
+                        + '</td></tr>').join('')
+                    + '</table>'
+                : '';
+        }
+
+        async _surveyAction(ev) {
+            const id = ev.target.getAttribute && ev.target.getAttribute('data-lsp-del');
+            if (!id || !window.confirm(`Delete ${id}?`)) return;
+            try {
+                const res = await fetch(`${API}/surveys/${encodeURIComponent(id)}`, {method: 'DELETE'});
+                this._showError(res.ok ? '' : `HTTP ${res.status}`);
+            } catch (e) {
+                this._showError(e.message);
+            }
+            this._refreshSlow();
         }
 
         _renderCalibration(cal) {
