@@ -17,3 +17,5 @@
 .lsp-proto--confirmed { font-weight: 600; }
 .lsp-proto--guess { opacity: 0.7; }
 .lsp-note { font-size: 0.8em; opacity: 0.8; margin-top: 0.4rem; }
+.lsp-scroll { max-height: 30rem; overflow: auto; }
+.lsp-scroll thead th { position: sticky; top: 0; background: var(--panel-bg, Canvas); }

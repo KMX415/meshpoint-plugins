@@ -37,6 +37,7 @@
             this._band = null;
             this._bandsLoaded = false;
             this._settingsLoaded = false;
+            this._histRows = null;
         }
 
         mount(root) {
@@ -366,14 +367,51 @@
         }
 
         _renderHistory(channels) {
+            // Rows are ordered by frequency and keyed by region and bucket, so a row keeps its place and only
+            // the cells whose values changed are touched as new bursts arrive.
             const el = this._q('[data-lsp-history]');
-            if (!channels.length) { el.textContent = 'Nothing recorded yet.'; return; }
-            el.innerHTML = '<table class="lsp-table"><tr><th>MHz</th><th>Region</th><th>Bursts</th><th>Last seen</th><th>Protocol</th></tr>'
-                + channels.slice(0, 100).map((c) => `<tr><td>${this._mhz(c.mean_freq_hz || c.freq_hz)}</td>`
-                    + `<td>${this._esc(c.region)}</td>`
-                    + `<td>${c.count}</td><td>${this._esc(new Date(c.last_seen * 1000).toLocaleString())}</td>`
-                    + `${this._protocolCell(c, c.evidence)}</tr>`).join('')
-                + '</table>';
+            if (!channels.length) {
+                el.textContent = 'Nothing recorded yet.';
+                this._histRows = null;
+                return;
+            }
+            if (!this._histRows || !el.querySelector('tbody')) {
+                el.innerHTML = '<div class="lsp-scroll"><table class="lsp-table"><thead><tr><th>MHz</th><th>Region</th>'
+                    + '<th>Bursts</th><th>Last seen</th><th>Protocol</th></tr></thead><tbody></tbody></table></div>';
+                this._histRows = new Map();
+            }
+            const body = el.querySelector('tbody');
+            const sorted = [...channels].sort(
+                (a, b) => a.freq_hz - b.freq_hz || (a.region < b.region ? -1 : a.region > b.region ? 1 : 0));
+            const seen = new Set();
+            let previous = null;
+            for (const c of sorted) {
+                const key = `${c.region}:${c.freq_hz}`;
+                seen.add(key);
+                let row = this._histRows.get(key);
+                if (!row) {
+                    row = {tr: document.createElement('tr'), cells: []};
+                    for (let i = 0; i < 5; i++) row.cells.push(row.tr.appendChild(document.createElement('td')));
+                    this._histRows.set(key, row);
+                }
+                const [mhz, region, bursts, last, proto] = row.cells;
+                const set = (cell, text) => { if (cell.textContent !== text) cell.textContent = text; };
+                set(mhz, this._mhz(c.mean_freq_hz || c.freq_hz));
+                set(region, c.region);
+                set(bursts, String(c.count));
+                set(last, new Date(c.last_seen * 1000).toLocaleString());
+                set(proto, c.confidence === 'confirmed' ? c.protocol : `${c.protocol} (${c.confidence})`);
+                const cls = `lsp-proto lsp-proto--${c.confidence}`;
+                if (proto.className !== cls) proto.className = cls;
+                const why = (c.evidence || []).join('\n');
+                if (proto.title !== why) proto.title = why;
+                const wanted = previous ? previous.nextSibling : body.firstChild;
+                if (row.tr !== wanted) body.insertBefore(row.tr, wanted);
+                previous = row.tr;
+            }
+            for (const [key, row] of this._histRows) {
+                if (!seen.has(key)) { row.tr.remove(); this._histRows.delete(key); }
+            }
         }
 
         async _refreshFast() {
