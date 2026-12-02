@@ -29,7 +29,7 @@ from src.api.auth.jwt_session import JwtSessionService
 from src.audio import sdr_registry
 
 from apps.rtltcp.backend import listener as lmod
-from apps.rtltcp.backend import netinfo, routes, tailscale
+from apps.rtltcp.backend import dongle, netinfo, routes, tailscale
 from apps.rtltcp.backend.listener import RtlTcpListener
 
 # /proc/net/tcp sample: a listener on 127.0.0.1:1234 (0x04D2), one client from 192.168.1.5:50000,
@@ -40,6 +40,56 @@ PROC_TCP = textwrap.dedent("""\
        1: 0100007F:04D2 0501A8C0:C350 01 00000000:00000000 00:00000000 00000000  1000        0 222 1
        2: 0100007F:1F90 0501A8C0:C351 01 00000000:00000000 00:00000000 00000000  1000        0 333 1
 """)
+
+
+BLOG_V4 = {"found": True, "count": 1, "name": "RTLSDRBlog Blog V4", "bias_tee_capable": True, "reason": "RTL-SDR Blog dongle"}
+GENERIC = {"found": True, "count": 1, "name": "Realtek RTL2838UHIDIR", "bias_tee_capable": False, "reason": "Realtek RTL2838UHIDIR has no known software-switchable bias tee"}
+
+
+def fake_usb(root, devices):
+    """Write a sysfs-like /sys/bus/usb/devices tree: [(name, vid, pid, busnum, devnum, manufacturer, product)]."""
+    for name, vid, pid, bus, dev, mfr, prod in devices:
+        d = Path(root) / name
+        d.mkdir()
+        for key, value in (("idVendor", vid), ("idProduct", pid), ("busnum", bus), ("devnum", dev),
+                           ("manufacturer", mfr), ("product", prod), ("serial", "00000001")):
+            (d / key).write_text(str(value) + "\n")
+
+
+class DongleTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+
+    def test_blog_v4_has_switchable_bias_tee(self):
+        fake_usb(self.root, [("1-1.1", "0bda", "2838", 1, 4, "RTLSDRBlog", "Blog V4"),
+                             ("1-1.4", "10c4", "ea60", 1, 5, "Silicon Labs", "CP2102")])
+        info = dongle.describe(root=self.root)
+        self.assertEqual((info["found"], info["count"], info["name"], info["bias_tee_capable"]),
+                         (True, 1, "RTLSDRBlog Blog V4", True))
+
+    def test_generic_dongle_does_not(self):
+        fake_usb(self.root, [("1-1", "0bda", "2838", 1, 2, "Realtek", "RTL2838UHIDIR")])
+        info = dongle.describe(root=self.root)
+        self.assertFalse(info["bias_tee_capable"])
+        self.assertIn("RTL2838UHIDIR", info["reason"])
+
+    def test_mixed_dongles_do_not_count_because_index_0_is_uncertain(self):
+        fake_usb(self.root, [("1-1", "0bda", "2838", 1, 2, "RTLSDRBlog", "Blog V3"),
+                             ("1-2", "0bda", "2832", 1, 3, "Realtek", "RTL2832U")])
+        info = dongle.describe(root=self.root)
+        self.assertEqual((info["count"], info["bias_tee_capable"]), (2, False))
+        self.assertIn("several", info["reason"])
+
+    def test_override_declares_a_generic_labelled_v3(self):
+        fake_usb(self.root, [("1-1", "0bda", "2838", 1, 2, "Realtek", "RTL2838UHIDIR")])
+        self.assertTrue(dongle.describe(override=True, root=self.root)["bias_tee_capable"])
+
+    def test_no_dongle(self):
+        info = dongle.describe(root=self.root)
+        self.assertEqual((info["found"], info["bias_tee_capable"]), (False, False))
+        self.assertEqual(dongle.describe(root=os.path.join(self.root, "missing"))["count"], 0)
 
 
 class NetinfoTests(unittest.TestCase):
@@ -97,9 +147,20 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(RtlTcpListener.from_config({"bias_tee": "yes"}).bias_tee)
         self.assertTrue(RtlTcpListener.from_config({"bias_tee": True}).bias_tee)
 
+    def test_bias_tee_needs_a_capable_dongle(self):
+        listener = RtlTcpListener()
+        with mock.patch.object(dongle, "describe", return_value=GENERIC):
+            with self.assertRaises(ValueError):
+                listener.set_bias_tee(True)
+            listener.set_bias_tee(False)          # turning it off is always allowed
+        self.assertFalse(listener.bias_tee)
+        self.assertTrue(RtlTcpListener.from_config({"bias_tee_capable": True}).bias_tee_override)
+        self.assertFalse(RtlTcpListener.from_config({"bias_tee_capable": "yes"}).bias_tee_override)
+
     def test_bias_tee_cannot_change_while_running(self):
         listener = RtlTcpListener()
-        listener.set_bias_tee(True)
+        with mock.patch.object(dongle, "describe", return_value=BLOG_V4):
+            listener.set_bias_tee(True)
         listener._proc = mock.Mock(returncode=None, pid=1)
         with self.assertRaises(ValueError):
             listener.set_bias_tee(False)
@@ -170,6 +231,9 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         patcher = mock.patch.dict(os.environ, {"PATH": tmp.name + os.pathsep + os.environ.get("PATH", "")})
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.dongle = mock.patch.object(dongle, "describe", return_value=BLOG_V4)   # a Blog V4 unless a test says not
+        self.dongle.start()
+        self.addCleanup(self.dongle.stop)
         self.port = free_port()
 
     def tearDown(self):
@@ -211,10 +275,25 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         try:
             with open("/proc/%d/cmdline" % listener._proc.pid, "rb") as fh:
                 self.assertIn(b"-T", fh.read().split(b"\0"))
-            self.assertTrue(listener.status()["bias_tee"])
+            self.assertTrue(listener.status()["bias_tee_active"])
         finally:
             await listener.stop()
         self.assertEqual(self.biast_log.read_text().split(), ["-b", "0"])
+
+    async def test_generic_dongle_never_gets_dash_t_or_rtl_biast(self):
+        listener = RtlTcpListener(port=self.port, bias_tee=True)        # setting saved earlier, e.g. before a swap
+        with mock.patch.object(dongle, "describe", return_value=GENERIC):
+            await listener.start()
+            try:
+                with open("/proc/%d/cmdline" % listener._proc.pid, "rb") as fh:
+                    self.assertNotIn(b"-T", fh.read().split(b"\0"))
+                st = listener.status()
+                self.assertFalse(st["bias_tee_active"])
+                self.assertIn("ignored", st["bias_tee_note"])
+            finally:
+                await listener.stop()
+        self.assertFalse(self.biast_log.exists())
+        self.assertIsNone(sdr_registry.current_owner())
 
     async def test_missing_rtl_biast_is_reported(self):
         listener = RtlTcpListener(port=self.port)
@@ -438,7 +517,13 @@ class BindRouteTests(unittest.TestCase):
                     self.assertEqual(client.put(url, json={"bias_tee": True}).status_code, 401)
                     self.assertEqual(client.put(url, headers=viewer, json={"bias_tee": True}).status_code, 403)
                     self.assertEqual(client.put(url, headers=admin, json={"bias_tee": "true"}).status_code, 422)
-                    res = client.put(url, headers=admin, json={"bias_tee": True})
+                    with mock.patch.object(dongle, "describe", return_value=GENERIC):
+                        res = client.put(url, headers=admin, json={"bias_tee": True})
+                    self.assertEqual(res.status_code, 422)
+                    self.assertIn("not available", res.json()["detail"])
+                    self.assertEqual(yaml.safe_load(path.read_text()), initial)       # nothing saved
+                    with mock.patch.object(dongle, "describe", return_value=BLOG_V4):
+                        res = client.put(url, headers=admin, json={"bias_tee": True})
                     self.assertEqual(res.status_code, 200, res.text)
                     self.assertTrue(res.json()["bias_tee"])
                     initial["plugins"]["rtltcp"]["bias_tee"] = True

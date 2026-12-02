@@ -162,6 +162,10 @@ async def set_bias_tee(
     listener = _require_listener()
     if listener.running:
         raise HTTPException(409, "Stop the server before changing antenna power")
+    if req.bias_tee:
+        info = listener.dongle_info()
+        if not info["bias_tee_capable"]:
+            raise HTTPException(422, "Antenna power is not available: %s" % info["reason"])
     with audit.timed_action(
         user=_claims.subject,
         action="config.plugin_update",

@@ -81,6 +81,9 @@
                                 <button class="terminal-button" type="button" data-rt-start>Start server</button>
                                 <button class="terminal-button" type="button" data-rt-stop>Stop</button>
                             </div>
+                            <div class="pager-actions">
+                                <span data-rt-dongle>Dongle: checking...</span>
+                            </div>
                             <div class="pager-actions" data-rt-ts-row>
                                 <span data-rt-ts-text>Tailscale: checking...</span>
                                 <button class="terminal-button" type="button" data-rt-ts-start style="display:none">Start Tailscale</button>
@@ -275,7 +278,7 @@
             if (error) text = `error -- ${error}`;
             else if (status.running) {
                 text = `serving on ${status.address}:${status.port} -- ${BIND_LABELS[status.bind] || status.bind}`;
-                if (status.bias_tee) text += ' -- antenna power ON';
+                if (status.bias_tee_active) text += ' -- antenna power ON';
             }
             else if (busyOwner) text = `busy -- the dongle is in use by ${OWNER_LABELS[busyOwner] || busyOwner}`;
             else if (status.last_error) text = `stopped -- ${status.last_error}`;
@@ -297,18 +300,33 @@
             const keep = this._root.querySelector('[data-rt-keep]');
             if (document.activeElement !== keep) keep.checked = !!status.keep_running;
 
+            const dongle = status.dongle || {};
+            const capable = !!dongle.bias_tee_capable;
+            const dongleEl = this._root.querySelector('[data-rt-dongle]');
+            if (!dongle.found) dongleEl.textContent = 'Dongle: no RTL-SDR found on USB';
+            else {
+                const more = dongle.count > 1 ? ` (+${dongle.count - 1} more)` : '';
+                dongleEl.textContent = `Dongle: ${dongle.name}${more} -- antenna power ${capable ? 'available' : 'not available'}`;
+            }
+            dongleEl.title = dongle.reason || '';
+
+            // Shown only when this dongle can switch antenna power, or when the saved setting is on
+            // (so it can be turned off even after swapping to a dongle that cannot).
             const bias = this._root.querySelector('[data-rt-bias]');
+            bias.parentElement.style.display = capable || status.bias_tee ? '' : 'none';
             if (document.activeElement !== bias) bias.checked = !!status.bias_tee;
-            bias.disabled = readOnly || !!status.running;
+            bias.disabled = readOnly || !!status.running || (!capable && !status.bias_tee);
             bias.parentElement.title = status.running
                 ? 'Stop the server to change antenna power'
-                : 'Put DC power on the antenna connector (bias tee) for an LNA or active antenna. Applied at start; switched off at every stop.';
+                : !capable
+                    ? `Ignored: ${dongle.reason || 'this dongle has no switchable bias tee'}. Untick to clear the setting.`
+                    : 'Put DC power on the antenna connector (bias tee) for an LNA or active antenna. Applied at start; switched off at every stop.';
 
             const warning = this._root.querySelector('[data-rt-warning]');
             if (status.bind === 'all') {
                 warning.style.display = '';
-                warning.textContent = 'Open to the local network: anyone who can reach this device can listen, retune, ' +
-                    'and switch on antenna power. rtl_tcp has no password and no encryption.';
+                warning.textContent = 'Open to the local network: anyone who can reach this device can listen and retune' +
+                    (capable ? ', and switch on antenna power' : '') + '. rtl_tcp has no password and no encryption.';
             } else {
                 warning.style.display = 'none';
             }

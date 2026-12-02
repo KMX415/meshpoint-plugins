@@ -11,9 +11,11 @@ no authentication and no encryption, so *where it listens* decides who can use i
 The choice can only change while the server is stopped. A bad configured value falls back to
 ``localhost``: it never widens access by mistake.
 
-Antenna power (bias tee): with ``bias_tee`` on, rtl_tcp starts with ``-T``. A client can also switch it
-on itself, so every stop runs ``rtl_biast -b 0`` (while the dongle is still claimed) to leave the
-antenna connector unpowered for whichever receiver uses the dongle next.
+Antenna power (bias tee): only on dongles known to have a software-switchable one (dongle.py: RTL-SDR
+Blog models, or declared with ``bias_tee_capable``). There, ``bias_tee`` starts rtl_tcp with ``-T``, and
+because a client can also switch it on, every stop runs ``rtl_biast -b 0`` (while the dongle is still
+claimed) so the next receiver gets an unpowered antenna connector. On other dongles -T and rtl_biast
+would drive a GPIO that may be wired to something else, so the plugin never uses them there.
 
 rtl_tcp's status lines go to stdout, which is block-buffered on a pipe, so they arrive late or never.
 Listening state and connected clients are read from /proc/net/tcp instead (sockets owned by the
@@ -36,7 +38,7 @@ from typing import Optional
 
 from src.audio import sdr_registry
 
-from . import netinfo
+from . import dongle, netinfo
 from .tailscale import TailscaleClient
 
 logger = logging.getLogger(__name__)
@@ -63,9 +65,10 @@ class RtlTcpListener:
 
     def __init__(self, bind: str = DEFAULT_BIND, port: int = DEFAULT_PORT, sample_rate: int = DEFAULT_SAMPLE_RATE,
                  gain_db: Optional[float] = None, ppm: int = 0, frequency_mhz: Optional[float] = None,
-                 keep_running: bool = False, bias_tee: bool = False) -> None:
+                 keep_running: bool = False, bias_tee: bool = False, bias_tee_capable: bool = False) -> None:
         self.bind = self.validate_bind(bind)
         self.bias_tee = bias_tee is True
+        self.bias_tee_override = bias_tee_capable is True
         self.port = self.validate_port(port)
         self.sample_rate = self.validate_sample_rate(sample_rate)
         self.gain_db = None if gain_db is None else self.validate_gain(gain_db)
@@ -86,6 +89,7 @@ class RtlTcpListener:
         self._clients: dict = {}          # "ip:port" -> first seen (epoch s)
         self._listening = False
         self._bias_note = ""              # outcome of the last switch-off at stop
+        self._session_bias = False        # this run's dongle has a switchable bias tee
         self.tailscale = TailscaleClient()
 
     @classmethod
@@ -104,7 +108,8 @@ class RtlTcpListener:
                 logger.warning("rtltcp: ignoring plugins.rtltcp.%s (%s)", key, exc)
                 continue
             kwargs[key] = value
-        return cls(keep_running=cfg.get("keep_running") is True, bias_tee=cfg.get("bias_tee") is True, **kwargs)
+        return cls(keep_running=cfg.get("keep_running") is True, bias_tee=cfg.get("bias_tee") is True,
+                   bias_tee_capable=cfg.get("bias_tee_capable") is True, **kwargs)
 
     # -- validation -------------------------------------------------------------------------
 
@@ -178,7 +183,14 @@ class RtlTcpListener:
         """Antenna power at the next start. Only while stopped: rtl_tcp applies -T at startup only."""
         if self.running:
             raise ValueError("Stop the server before changing antenna power")
+        if value:
+            info = self.dongle_info()
+            if not info["bias_tee_capable"]:
+                raise ValueError("Antenna power is not available: %s" % info["reason"])
         self.bias_tee = bool(value)
+
+    def dongle_info(self) -> dict:
+        return dongle.describe(override=self.bias_tee_override)
 
     def set_keep_running(self, value: bool) -> None:
         """Switch keep-running on/off, effective immediately. Call from the event loop."""
@@ -228,6 +240,8 @@ class RtlTcpListener:
             "tailscale_address": tailscale,
             "tailscale": self.tailscale.status(),
             "bias_tee": self.bias_tee,
+            "dongle": self.dongle_info(),
+            "bias_tee_active": self.running and self.bias_tee and self._session_bias,
             "bias_tee_note": self._bias_note,
             "sample_rate": self.sample_rate,
             "gain_db": self.gain_db,
@@ -241,12 +255,12 @@ class RtlTcpListener:
 
     # -- start / stop ---------------------------------------------------------------------
 
-    def command(self, address: str) -> list:
+    def command(self, address: str, bias_ok: bool = True) -> list:
         cmd = ["rtl_tcp", "-a", address, "-p", str(self.port), "-f", str(self.frequency_hz),
                "-s", str(self.sample_rate), "-P", str(self.ppm)]
         if self.gain_db is not None:
             cmd += ["-g", "%g" % self.gain_db]
-        if self.bias_tee:
+        if self.bias_tee and bias_ok:
             cmd.append("-T")
         return cmd
 
@@ -259,12 +273,18 @@ class RtlTcpListener:
             if self.running:
                 return
             address = self.resolve_address(self.bind)
+            info = self.dongle_info()
+            self._session_bias = info["bias_tee_capable"]
+            if self.bias_tee and not self._session_bias:
+                self._bias_note = "antenna power setting ignored: %s" % info["reason"]
+                logger.warning("rtltcp: %s", self._bias_note)
             sdr_registry.claim(_OWNER)
             try:
                 await self._start_locked_retrying(address)
             except Exception:
                 await self._stop_locked_no_release()
-                await self._bias_off()
+                if self._session_bias:
+                    await self._bias_off()
                 sdr_registry.release(_OWNER)
                 raise
 
@@ -273,7 +293,7 @@ class RtlTcpListener:
             await self._stop_locked()
 
     async def _start_locked(self, address: str) -> None:
-        cmd = self.command(address)
+        cmd = self.command(address, bias_ok=self._session_bias)
         logger.info("rtltcp starting: %s", " ".join(cmd))
         self._last_error = ""
         self._proc = await asyncio.create_subprocess_exec(
@@ -319,7 +339,7 @@ class RtlTcpListener:
     async def _stop_locked(self) -> None:
         had_process = self._proc is not None
         await self._stop_locked_no_release()
-        if had_process:
+        if had_process and self._session_bias:
             await self._bias_off()
         sdr_registry.release(_OWNER)
 
