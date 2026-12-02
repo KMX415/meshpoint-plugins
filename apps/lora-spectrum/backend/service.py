@@ -28,7 +28,7 @@ from src.audio import sdr_registry
 from .bands import band_for, band_list
 from .correlate import BurstObs, Correlator, PacketObs
 from .history import ChannelHistory
-from .protocol import LABELS, classify as classify_channel
+from .protocol import LABELS, classify as classify_channel, plan_groups, survey_slots
 from .settings import SpectrumSettings, build_settings
 from .survey import (
     SurveyAccumulator, SurveyStore, build_meta, build_report, is_valid_id, make_id, report_csv, summarize,
@@ -204,7 +204,8 @@ class SpectrumService:
             if mode == "survey":
                 started = time.time()
                 self._survey = SurveyAccumulator(
-                    band["lo_hz"], bin_hz, self._assembler.n_bins, self.settings.threshold_db)
+                    band["lo_hz"], bin_hz, self._assembler.n_bins, self.settings.threshold_db,
+                    slots=survey_slots(self.settings.region), groups=plan_groups(self.settings.region))
                 self._survey_info = {
                     "id": make_id(started), "meta": meta, "region": self.settings.region, "band": dict(band),
                     "settings": self.settings.as_dict(), "started_at": started,
@@ -251,6 +252,7 @@ class SpectrumService:
                 "started_at": info["started_at"], "requested_duration_s": info["requested_s"],
                 "elapsed_s": round(time.time() - info["started_at"], 1), "sweeps": acc.sweeps,
                 "channels": acc.channels(self._survey_classifier(info["region"])),
+                "groups": acc.groups(),
                 "noise_floor": acc.noise_floor(),
             }
         return {"running": False, "last": self._last_report}

@@ -248,6 +248,103 @@ class SettingsTests(unittest.TestCase):
             self.assertTrue(24_000_000 <= band["lo_hz"] and band["hi_hz"] <= 1_766_000_000, key)
 
 
+class SurveySlotTests(unittest.TestCase):
+    def test_us_grid_is_104_slots_of_250_khz_with_longfast_on_slot_20(self):
+        first, width, count = protocol.survey_slots("US")
+        self.assertEqual((first, width, count), (902_125_000.0, 250_000.0, 104))
+        self.assertEqual(first + 19 * width, 906_875_000.0)
+        self.assertIsNone(protocol.survey_slots("EU_868"))
+
+    def test_bins_tally_into_the_slot_they_fall_in(self):
+        # four 125 kHz bins from 902.0 MHz; slots of 250 kHz centred 902.125 and 902.375
+        acc = survey.SurveyAccumulator(902_000_000, 125_000.0, 4, 10.0, slots=(902_125_000.0, 250_000.0, 2))
+        row = [NOISE, NOISE, NOISE + 20, NOISE]
+        acc.add_row(row, 1.0)
+        acc.add_row(row, 2.0)
+        ch = acc.channels()
+        self.assertEqual([(c["slot"], c["freq_hz"], c["active_sweeps"]) for c in ch],
+                         [(1, 902_125_000, 0), (2, 902_375_000, 2)])
+        acc.add_burst(902_300_000)
+        self.assertEqual([c["bursts"] for c in acc.channels()], [0, 1])
+
+    def test_bins_outside_every_slot_are_ignored(self):
+        acc = survey.SurveyAccumulator(902_000_000, 125_000.0, 4, 10.0, slots=(902_375_000.0, 250_000.0, 1))
+        acc.add_row([NOISE + 30, NOISE, NOISE, NOISE + 30], 1.0)
+        self.assertEqual(len(acc.channels()), 1)
+        self.assertEqual(acc.add_burst(901_000_000), None)
+
+
+class SurveyFloorAndGroupTests(unittest.TestCase):
+    def grid(self, **kw):
+        return survey.SurveyAccumulator(902_000_000, 100_000.0, 8, 10.0, **kw)
+
+    def test_a_steady_carrier_is_the_floor_not_activity(self):
+        acc = self.grid()
+        for k in range(20):
+            row = [NOISE] * 8
+            row[1] = NOISE + 30                      # present in every sweep
+            row[5] = NOISE + 30 if k in (3, 4, 5) else NOISE
+            acc.add_row(row, 10.0 * k)
+        by = {c["freq_hz"]: c["active_sweeps"] for c in acc.channels()}
+        self.assertEqual(by[902_150_000], 0)
+        self.assertEqual(by[902_550_000], 3)
+
+    def test_floor_blocks_roll_over_and_combine(self):
+        acc = self.grid()
+        for k in range(24):
+            row = [NOISE] * 8
+            row[2] = NOISE + 30 if k % 12 == 5 else NOISE
+            acc.add_row(row, k * 600.0)              # 4 hours of 10-minute spacing -> 4 blocks
+        self.assertEqual(acc._done["n"], 18)         # three closed blocks of 6 sweeps
+        ch = acc.channels()
+        self.assertEqual(ch[2]["active_sweeps"], 2)
+        self.assertAlmostEqual(ch[2]["duty"], 2 / 24, places=4)
+
+    def test_open_block_is_rescored_as_it_grows(self):
+        acc = self.grid()
+        for k in range(12):
+            acc.add_row([NOISE] * 8, k)
+        self.assertEqual(acc.channels()[0]["active_sweeps"], 0)
+        row = [NOISE] * 8
+        row[0] = NOISE + 30
+        acc.add_row(row, 12.0)
+        self.assertEqual(acc.channels()[0]["active_sweeps"], 1)
+
+    def test_groups_count_any_channel_and_name_the_busiest(self):
+        groups = [("pair", [(902_050_000.0, 100_000.0), (902_450_000.0, 100_000.0)]),
+                  ("off band", [(950_000_000.0, 125_000.0)])]
+        acc = self.grid(groups=groups)
+        for k in range(20):
+            row = [NOISE] * 8
+            if k in (2, 3):
+                row[4] = NOISE + 30
+            if k == 9:
+                row[0] = NOISE + 30
+            acc.add_row(row, float(k))
+        out = acc.groups()
+        self.assertEqual([g["name"] for g in out], ["pair"])      # the off-band group has no bins
+        self.assertEqual(out[0]["occupancy_pct"], 15.0)
+        self.assertEqual((out[0]["busiest_mhz"], out[0]["busiest_pct"]), (902.45, 10.0))
+
+    def test_report_carries_groups_and_floor(self):
+        acc = self.grid(groups=[("g", [(902_050_000.0, 100_000.0)])])
+        for k in range(3):
+            acc.add_row([NOISE] * 8, float(k))
+        report = survey.build_report(
+            acc, survey_id="survey-20260101T000000Z", meta=survey.build_meta(), region="US",
+            band={"name": "x", "lo_hz": 902_000_000, "hi_hz": 902_800_000}, settings={}, started_at=0.0,
+            ended_at=3.0, requested_s=None, reason="stopped")
+        self.assertEqual((report["floor"], [g["name"] for g in report["groups"]]), ("hourly", ["g"]))
+
+    def test_us_plan_groups(self):
+        names = [n for n, _ in protocol.plan_groups("US")]
+        self.assertEqual(len(names), 12)
+        self.assertIn("Meshtastic LongFast default slot (906.875 MHz)", names)
+        self.assertIn("MeshCore US/Canada narrow preset (910.525 MHz)", names)
+        self.assertEqual(protocol.plan_groups("US")[0][1][0], (902_300_000.0, 125_000.0))
+        self.assertFalse(any(n.startswith("LoRaWAN") for n, _ in protocol.plan_groups("ANZ")))
+
+
 class SurveyTests(unittest.TestCase):
     def acc(self, n_bins=8, bin_hz=50_000.0, threshold=10.0):
         # 8 bins of 50 kHz from 902.0 MHz, 100 kHz buckets -> 4 buckets
@@ -353,8 +450,8 @@ class SurveyTests(unittest.TestCase):
         self.assertEqual((report["sweeps"], report["duration_s"], report["occupied_buckets"]), (3, 90.0, 1))
         self.assertEqual(report["stopped_reason"], "stopped")
         lines = survey.report_csv(report).splitlines()
-        self.assertEqual(lines[0], "freq_mhz,duty_pct,active_sweeps,bursts,mean_peak_db,max_db,occupied,protocol,confidence")
-        self.assertEqual(lines[3].split(",")[:4], ["902.2500", "100.00", "3", "1"])
+        self.assertEqual(lines[0], "slot,freq_mhz,duty_pct,active_sweeps,bursts,mean_peak_db,max_db,occupied,protocol,confidence")
+        self.assertEqual(lines[3].split(",")[:5], ["", "902.2500", "100.00", "3", "1"])
 
     def test_store_round_trip_list_delete_and_cap(self):
         import tempfile

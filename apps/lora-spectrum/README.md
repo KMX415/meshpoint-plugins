@@ -24,7 +24,7 @@ validated on RF hardware.
 
 ## Protocol labels
 
-The history table, the survey report and the CSV carry a protocol, a confidence and the evidence
+The survey table, the survey report and the CSV carry a protocol, a confidence and the evidence
 behind it (hover the protocol on the tab). Labels: `meshtastic`, `meshcore`, `lorawan`, `wideband`
 and `unknown`. Confidence is:
 
@@ -51,7 +51,23 @@ AU 916.575 and NZ 917.375 MHz, all 62.5 kHz). MeshCore presets are suggestions, 
 ## Survey mode
 
 Choose **Survey (occupancy report)** on the tab to run a sweep that also tallies, per
-100 kHz channel, how much of the time energy was present. Optionally set a duration (1 minute
+channel slot, how much of the time energy was present. Slots are the 250 kHz Meshtastic grid
+numbered from the band's lower edge (US: 104 slots, slot 1 at 902.125 MHz, LongFast's default
+slot 20 at 906.875 MHz); a channel is active in a sweep when any bin inside its width is over the
+threshold. Regions with fewer than four slots (EU 868) fall back to 100 kHz buckets. Surveys saved
+before this change keep their 100 kHz buckets.
+
+"Over the threshold" is measured against each bin's own floor, its median over the surrounding hour
+of the survey, so a steady carrier or a slow drift in the floor does not count as activity (and a
+transmitter that is on for the whole hour is absorbed into the floor too). A block is scored when its
+hour ends; the live view scores the open block as it grows, and a final block under 10 sweeps reuses
+the previous floor.
+
+The report also has `groups`, the channel plans from the US915 survey kit: LoRaWAN US915 uplink
+sub-bands 1-8 (125 kHz), the 500 kHz uplink and downlink/beacon channels, Meshtastic's LongFast
+default slot and the published MeshCore presets. Each group gives the share of sweeps with any of its
+channels active and its busiest channel. This is energy only; a group's name says where the energy was,
+not what sent it. Optionally set a duration (1 minute
 to 7 days); with no duration it runs until you press Stop. Label, location, antenna and notes
 are stored with the report so surveys from different sites can be compared.
 
@@ -110,7 +126,7 @@ All routes are under `/api/lora-spectrum` and use the dashboard's authentication
 | `GET /bands` | Supported regions and their edges |
 | `GET /waterfall?since=N` | Waterfall rows newer than sequence N (max-pooled to 512 columns, integer dB) |
 | `GET /events?limit=N` | Most recent new bursts |
-| `GET /history` | Frequencies seen, with counts and first/last seen |
+| `GET /history` | Frequencies seen, with counts and first/last seen (still recorded; the tab no longer shows it) |
 | `POST /start` | Begin sweeping (optional settings in the JSON body). `mode` is `sweep`, `calibrate` or `survey`; survey also takes `duration_min` (1-10080), `label`, `location`, `antenna`, `notes` |
 | `GET /survey/current` | Live tally while a survey runs, or the last finished report |
 | `GET /surveys` | Saved surveys, newest first |
