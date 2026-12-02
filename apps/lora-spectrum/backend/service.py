@@ -277,14 +277,17 @@ class SpectrumService:
             self._last_report = None
         return self._survey_store.delete(survey_id) if self._survey_store else True
 
-    def _finalize_survey(self, reason: str) -> None:
-        """Turn the running tally into a saved report. Called once when capture stops."""
+    async def _finalize_survey(self, reason: str) -> None:
+        """Turn the running tally into a saved report. Called once when capture stops.
+
+        Building it scores the last open block exactly (seconds on a Pi for a long block), so it runs in a
+        worker thread rather than on the event loop."""
         info, acc = self._survey_info, self._survey
         self._survey = self._survey_info = None
         if info is None or acc is None or acc.sweeps == 0:
             return
-        report = build_report(
-            acc, survey_id=info["id"], meta=info["meta"], region=info["region"], band=info["band"],
+        report = await asyncio.to_thread(
+            build_report, acc, survey_id=info["id"], meta=info["meta"], region=info["region"], band=info["band"],
             settings=info["settings"], started_at=info["started_at"], ended_at=time.time(),
             requested_s=info["requested_s"], reason=reason, classify=self._survey_classifier(info["region"]),
         )
@@ -419,7 +422,7 @@ class SpectrumService:
         await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks = []
         sdr_registry.release(_OWNER)
-        self._finalize_survey(reason)
+        await self._finalize_survey(reason)
         self._save_history(force=True)
 
     async def _read_stdout(self, proc) -> None:
@@ -441,7 +444,7 @@ class SpectrumService:
             timer, self._survey_timer = self._survey_timer, None
             if timer is not None:
                 timer.cancel()
-            self._finalize_survey("error")
+            await self._finalize_survey("error")
             self._save_history(force=True)
 
     async def _read_stderr(self, proc) -> None:

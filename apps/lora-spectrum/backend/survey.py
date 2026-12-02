@@ -14,10 +14,14 @@ from __future__ import annotations
 import csv
 import io
 import json
+import logging
 import re
+import threading
 import time
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
+from operator import sub
 from pathlib import Path
 from statistics import median
 from typing import Optional
@@ -28,15 +32,22 @@ _EVIDENCE_KEEP = 50
 # about 0.5%, busiest channel 1.6%), so "active in one sweep" does not mean occupied. A channel counts as
 # occupied when its duty reaches the larger of this floor and a multiple of the survey's median duty,
 # which is what noise alone gives in that survey.
+logger = logging.getLogger(__name__)
+
 MIN_OCCUPIED_DUTY = 0.01
 NOISE_MULTIPLE = 3.0
 # Activity is judged against each bin's own floor: its median over the surrounding block of sweeps, so slow
-# changes in the floor (the day warming up, a gain change) do not count as activity. A block is scored when
-# it ends; the open block is scored on demand, and a trailing block too short for a median reuses the last
-# floor (or, with none yet, each sweep's own median).
+# changes in the floor (the day warming up, a gain change) do not count as activity. A trailing block too
+# short for a median reuses the last floor (or, with none yet, each sweep's own median).
+#
+# Scoring a whole block takes seconds on a Pi 4 (about 3.4 s for an hour of 1040-bin sweeps), so it never
+# runs on the event loop. The live view scores each sweep once, as it arrives, against a reference floor:
+# the last closed block's exact floor, or before there is one, the open block's own floor re-estimated at
+# 10, 20, 40 and 80 sweeps of the first block. When a block closes, a worker thread scores it exactly against its own floor
+# and that result replaces the block's live tally. The saved report holds only exact block scores.
 FLOOR_BLOCK_S = 3600.0
 MIN_FLOOR_ROWS = 10
-_REFRESH_ROWS = 30
+_WARMUP_STEPS = (10, 20, 40, 80)
 MAX_SURVEY_MINUTES = 7 * 24 * 60
 MAX_SAVED = 50
 _REPORT_VERSION = 1
@@ -119,6 +130,19 @@ class SurveyAccumulator:
             n_buckets = int(slots[2])
         self._n = n_buckets
         self._bucket_of = [self._bucket(band_lo_hz + (i + 0.5) * bin_hz) for i in range(n_bins)]
+        # Bins map to buckets in order, so each bucket is one contiguous run of bins: (bucket, lo, hi).
+        self._ranges: list = []
+        for i, b in enumerate(self._bucket_of):
+            if b is None:
+                continue
+            if self._ranges and self._ranges[-1][0] == b:
+                self._ranges[-1][2] = i + 1
+            else:
+                self._ranges.append([b, i, i + 1])
+        self._ranges = [tuple(r) for r in self._ranges]
+        # Peak level per bucket does not depend on the floor, so it is tallied once as each sweep arrives.
+        self._sum = [0.0] * n_buckets
+        self._max = [float("-inf")] * n_buckets
         self._bursts = [0] * n_buckets
         self._freqs: list = [[] for _ in range(n_buckets)]
         self._widths: list = [[] for _ in range(n_buckets)]
@@ -134,8 +158,16 @@ class SurveyAccumulator:
                 self._group_defs.append((name, ranges))
         self._done = self._new_tally()
         self._block: list = []              # (t, array of dB) for the block being filled
-        self._last_floor: Optional[list] = None
-        self._provisional: Optional[tuple] = None    # (rows when computed, tally)
+        self._live = self._new_tally()       # the open block, scored sweep by sweep against _ref_limits
+        self._ref_limits: Optional[array] = None
+        self._ref_exact = False              # _ref_limits come from a closed block's exact floor
+        self._last_floor: Optional[list] = None   # written by the worker only
+        self._pending: dict = {}             # closed block seq -> its live tally, until the exact one lands
+        self._seq = 0
+        self._lock = threading.Lock()
+        self._pool: Optional[ThreadPoolExecutor] = None
+        self._futures: list = []
+        self._finished = False
         self.sweeps = 0
         self._floors: list = []
         self.first_at: Optional[float] = None
@@ -146,8 +178,7 @@ class SurveyAccumulator:
         return self._n
 
     def _new_tally(self) -> dict:
-        return {"n": 0, "active": [0] * self._n, "sum": [0.0] * self._n, "max": [float("-inf")] * self._n,
-                "g_any": [0] * len(self._group_defs),
+        return {"n": 0, "active": [0] * self._n, "g_any": [0] * len(self._group_defs),
                 "g_chan": [[0] * len(ranges) for _, ranges in self._group_defs]}
 
     def add_row(self, row, t: float) -> None:
@@ -155,7 +186,24 @@ class SurveyAccumulator:
             raise ValueError("Row length does not match the survey grid")
         if self._block and t - self._block[0][0] >= FLOOR_BLOCK_S:
             self._close_block()
-        self._block.append((t, array("f", row)))
+        stored = array("f", row)
+        self._block.append((t, stored))
+        sums, maxes = self._sum, self._max
+        for b, lo, hi in self._ranges:
+            peak = max(stored[lo:hi])
+            sums[b] += peak
+            if peak > maxes[b]:
+                maxes[b] = peak
+        rows = len(self._block)
+        if self._seq == 0 and rows in _WARMUP_STEPS:
+            # 10, 20, 40, 80 sweeps: re-estimate the floor from the open block and rescore it (cheap this small).
+            self._ref_limits = self._limits(self._floor_of(self._block))
+            live = self._new_tally()
+            for _, r in self._block:
+                self._score_into(live, r, self._ref_limits)
+            self._live = live
+        else:
+            self._score_into(self._live, stored, self._ref_limits)
         self._floors.append(median(row))
         self.sweeps += 1
         if self.first_at is None:
@@ -163,77 +211,98 @@ class SurveyAccumulator:
         self.last_at = t
 
     def _close_block(self) -> None:
-        self._merge(self._done, self._score(self._block, remember=True))
-        self._block = []
-        self._provisional = None
+        """Hand the open block to the worker for exact scoring; its live tally stands in until then."""
+        rows, live, seq = self._block, self._live, self._seq
+        self._block, self._live, self._seq = [], self._new_tally(), seq + 1
+        with self._lock:
+            self._pending[seq] = live
+        if self._pool is None:
+            self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lora-survey")
+        self._futures.append(self._pool.submit(self._score_block, seq, rows))
+
+    def _score_block(self, seq: int, rows: list) -> None:
+        """Worker thread: score a closed block against its own floor. One worker, so blocks land in order."""
+        floor = self._floor_of(rows) if len(rows) >= MIN_FLOOR_ROWS else self._last_floor
+        limits = self._limits(floor) if floor is not None else None
+        tally = self._new_tally()
+        for _, row in rows:
+            self._score_into(tally, row, limits)
+        with self._lock:
+            self._merge(self._done, tally)
+            self._pending.pop(seq, None)
+            if len(rows) >= MIN_FLOOR_ROWS:
+                self._last_floor = floor
+                self._ref_limits, self._ref_exact = limits, True
+
+    def settle(self) -> None:
+        """Wait for closed blocks to be scored exactly. A block whose scoring failed keeps its live tally."""
+        futures, self._futures = self._futures, []
+        for fut in futures:
+            try:
+                fut.result()
+            except Exception:
+                logger.exception("lora-spectrum survey block scoring failed; keeping its live tally")
+
+    def finish(self) -> None:
+        """Close the open block and wait until every block is scored exactly. Call once, off the event loop."""
+        if self._finished:
+            return
+        self._finished = True
+        if self._block:
+            self._close_block()
+        self.settle()
+        if self._pool is not None:
+            self._pool.shutdown(wait=False)
+
+    @staticmethod
+    def _floor_of(rows: list) -> list:
+        return [median(col) for col in zip(*(r for _, r in rows))]
+
+    def _limits(self, floor) -> array:
+        thr = self.threshold_db
+        return array("f", (f + thr for f in floor))
+
+    def _score_into(self, tally: dict, row, limits: Optional[array]) -> None:
+        """Add one sweep to *tally*: a bucket or plan channel is active when any of its bins reaches its limit."""
+        if limits is not None:
+            over = list(map(sub, row, limits))          # margin over the limit per bin, C-level
+        else:
+            level = median(row) + self.threshold_db
+            over = [v - level for v in row]
+        active = tally["active"]
+        for b, lo, hi in self._ranges:
+            if max(over[lo:hi]) >= 0:
+                active[b] += 1
+        g_any, g_chan = tally["g_any"], tally["g_chan"]
+        for g, (_, chans) in enumerate(self._group_defs):
+            any_hot = False
+            counts = g_chan[g]
+            for c, (_, lo, hi) in enumerate(chans):
+                if max(over[lo:hi]) >= 0:
+                    counts[c] += 1
+                    any_hot = True
+            g_any[g] += any_hot
+        tally["n"] += 1
 
     @staticmethod
     def _merge(into: dict, add: dict) -> None:
         into["n"] += add["n"]
         for key in ("active", "g_any"):
             into[key] = [a + b for a, b in zip(into[key], add[key])]
-        into["sum"] = [a + b for a, b in zip(into["sum"], add["sum"])]
-        into["max"] = [max(a, b) for a, b in zip(into["max"], add["max"])]
         into["g_chan"] = [[a + b for a, b in zip(x, y)] for x, y in zip(into["g_chan"], add["g_chan"])]
 
-    def _score(self, rows: list, remember: bool = False) -> dict:
-        """Tally *rows* against per-bin floors taken from those rows."""
-        tally = self._new_tally()
-        if not rows:
-            return tally
-        if len(rows) >= MIN_FLOOR_ROWS:
-            floor = [median(col) for col in zip(*(r for _, r in rows))]
-            if remember:
-                self._last_floor = floor
-        else:
-            floor = self._last_floor
-        thr = self.threshold_db
-        limits = [f + thr for f in floor] if floor is not None else None
-        bucket_of, n = self._bucket_of, self._n
-        for _, row in rows:
-            lim = limits if limits is not None else [median(row) + thr] * self.n_bins
-            peaks = [float("-inf")] * n
-            hot = bytearray(self.n_bins)
-            seen = bytearray(n)
-            for i, value in enumerate(row):
-                b = bucket_of[i]
-                if b is None:
-                    continue
-                if value > peaks[b]:
-                    peaks[b] = value
-                if value >= lim[i]:
-                    hot[i] = 1
-                    seen[b] = 1
-            for b in range(n):
-                if peaks[b] == float("-inf"):
-                    continue
-                tally["sum"][b] += peaks[b]
-                if peaks[b] > tally["max"][b]:
-                    tally["max"][b] = peaks[b]
-                tally["active"][b] += seen[b]
-            for g, (_, ranges) in enumerate(self._group_defs):
-                any_hot = False
-                for c, (_, lo, hi) in enumerate(ranges):
-                    if any(hot[lo:hi]):
-                        tally["g_chan"][g][c] += 1
-                        any_hot = True
-                tally["g_any"][g] += any_hot
-            tally["n"] += 1
-        return tally
-
     def _view(self, exact: bool = False) -> dict:
-        """Everything scored so far, with the open block scored too (reused until it grows by a few sweeps)."""
-        if not self._block:
-            return self._done
-        rows = len(self._block)
-        cached = self._provisional
-        if exact or cached is None or rows >= MIN_FLOOR_ROWS * 10 and rows - cached[0] >= _REFRESH_ROWS \
-                or rows < MIN_FLOOR_ROWS * 10 and rows != cached[0]:
-            cached = self._provisional = (rows, self._score(self._block))
-        merged = {k: (list(v) if not isinstance(v, int) else v) for k, v in self._done.items()}
-        merged["g_chan"] = [list(x) for x in self._done["g_chan"]]
-        self._merge(merged, cached[1])
-        return merged
+        """Exact scores of closed blocks plus live tallies for the rest. *exact* finishes the survey first."""
+        if exact:
+            self.finish()
+        with self._lock:
+            out = self._new_tally()
+            self._merge(out, self._done)
+            for live in self._pending.values():
+                self._merge(out, live)
+        if not exact:
+            self._merge(out, self._live)
+        return out
 
     def _bucket(self, hz: float) -> Optional[int]:
         b = int((hz - self._origin_hz) // self.bucket_hz)
@@ -277,8 +346,8 @@ class SurveyAccumulator:
                     "duty": round(view["active"][b] / view["n"], 4),
                     "active_sweeps": view["active"][b],
                     "bursts": self._bursts[b],
-                    "mean_peak_db": round(view["sum"][b] / view["n"], 1),
-                    "max_db": round(view["max"][b], 1),
+                    "mean_peak_db": round(self._sum[b] / self.sweeps, 1),
+                    "max_db": round(self._max[b], 1),
                 }
                 if self.slots is not None:
                     record["slot"] = b + 1

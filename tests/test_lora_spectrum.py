@@ -3,6 +3,7 @@ import importlib.util
 from pathlib import Path
 import sys
 import time
+import threading
 import unittest
 
 BACKEND = Path(__file__).resolve().parents[1] / "apps/lora-spectrum/backend"
@@ -295,6 +296,7 @@ class SurveyFloorAndGroupTests(unittest.TestCase):
             row = [NOISE] * 8
             row[2] = NOISE + 30 if k % 12 == 5 else NOISE
             acc.add_row(row, k * 600.0)              # 4 hours of 10-minute spacing -> 4 blocks
+        acc.settle()
         self.assertEqual(acc._done["n"], 18)         # three closed blocks of 6 sweeps
         ch = acc.channels()
         self.assertEqual(ch[2]["active_sweeps"], 2)
@@ -309,6 +311,72 @@ class SurveyFloorAndGroupTests(unittest.TestCase):
         row[0] = NOISE + 30
         acc.add_row(row, 12.0)
         self.assertEqual(acc.channels()[0]["active_sweeps"], 1)
+
+    def test_closed_blocks_are_scored_off_the_calling_thread(self):
+        acc = self.grid()
+        seen = []
+        real = acc._score_block
+
+        def spy(seq, rows):
+            seen.append(threading.get_ident())
+            real(seq, rows)
+
+        acc._score_block = spy
+        for k in range(30):
+            acc.add_row([NOISE] * 8, k * 150.0)       # 24 sweeps per hour -> one closed block
+        acc.settle()
+        self.assertEqual(len(seen), 1)
+        self.assertNotEqual(seen[0], threading.get_ident())
+        acc.finish()
+        self.assertEqual(len(seen), 2)
+
+    def test_live_tally_stands_in_until_the_exact_score_lands(self):
+        acc = self.grid()
+        gate = threading.Event()
+        real = acc._score_block
+
+        def slow(seq, rows):
+            gate.wait(5)
+            real(seq, rows)
+
+        acc._score_block = slow
+        for k in range(30):
+            row = [NOISE] * 8
+            row[3] = NOISE + 30 if k == 15 else NOISE
+            acc.add_row(row, k * 150.0)
+        self.assertEqual(acc._done["n"], 0)                       # still being scored
+        self.assertEqual(acc.channels()[3]["active_sweeps"], 1)   # the live tally covers it
+        gate.set()
+        acc.settle()
+        self.assertEqual(acc._done["n"], 24)
+        self.assertEqual(acc.channels()[3]["active_sweeps"], 1)
+
+    def test_a_failed_block_keeps_its_live_tally(self):
+        acc = self.grid()
+
+        def boom(seq, rows):
+            raise RuntimeError("boom")
+
+        acc._score_block = boom
+        for k in range(30):
+            row = [NOISE] * 8
+            row[3] = NOISE + 30 if k == 15 else NOISE
+            acc.add_row(row, k * 150.0)
+        with self.assertLogs(survey.logger.name, "ERROR"):
+            ch = acc.channels(exact=True)
+        self.assertEqual(ch[3]["active_sweeps"], 1)
+
+    def test_finish_is_idempotent_and_exact_matches_live_here(self):
+        acc = self.grid()
+        for k in range(20):
+            row = [NOISE] * 8
+            row[6] = NOISE + 30 if k in (4, 11) else NOISE
+            acc.add_row(row, float(k))
+        live = [c["active_sweeps"] for c in acc.channels()]
+        exact = [c["active_sweeps"] for c in acc.channels(exact=True)]
+        acc.finish()
+        self.assertEqual(live, exact)
+        self.assertEqual(exact[6], 2)
 
     def test_groups_count_any_channel_and_name_the_busiest(self):
         groups = [("pair", [(902_050_000.0, 100_000.0), (902_450_000.0, 100_000.0)]),
