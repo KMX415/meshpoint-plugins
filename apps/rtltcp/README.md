@@ -22,8 +22,42 @@ DC power on the antenna connector. So the tab lets you choose where it listens:
 The choice is saved as `plugins.rtltcp.bind` (`localhost`, `tailscale` or `all`). It can only change
 while the server is stopped. An invalid configured value falls back to `localhost`.
 
-The plugin never passes `-T`, so it does not switch on the bias tee itself. A connected client can,
-because rtl_tcp accepts that command from clients.
+## Antenna power (bias tee)
+
+**Antenna power (bias tee)** on the tab puts DC power (about 4.5 V on RTL-SDR Blog V3/V4 dongles) on
+the antenna connector, for an LNA or an active antenna. It is off by default, asks for confirmation,
+is applied when the server starts (`rtl_tcp -T`), and can only change while the server is stopped.
+It is saved as `plugins.rtltcp.bias_tee`.
+
+A connected client can also switch the bias tee on, whatever this setting says. So every time the
+server stops (Stop, idle stop, or rtl_tcp exiting), the plugin runs `rtl_biast -b 0` before releasing
+the dongle, so the next receiver does not inherit a powered antenna connector. The tab shows if that
+fails or `rtl_biast` is missing (it ships in the same `rtl-sdr` package).
+
+Only use it with equipment that expects DC on its input. A DC-shorted antenna or a passive device that
+does not expect DC can be damaged, or can damage the dongle.
+
+## Starting Tailscale from the tab
+
+The tab shows Tailscale's state (running, stopped, logged out, or the `tailscaled` service not running)
+and, when it is not running, a **Start Tailscale** button:
+
+- **Stopped** (`tailscale down`): turns it back on with the device's existing settings.
+- **Logged out**: starts a login and shows a **Log this device in** link; open it, sign in, and the
+  tab shows Tailscale running once the device has joined.
+- **`tailscaled` not running**: the tab shows the command to start it (`sudo systemctl start tailscaled`).
+  The plugin does not start system services.
+
+The plugin talks to tailscaled's local API and only changes "running", not any other Tailscale setting.
+Meshpoint runs as the `meshpoint` user, which may read Tailscale's state but not change it until it is
+made Tailscale's operator. Run this once on the device:
+
+```
+sudo tailscale set --operator=meshpoint
+```
+
+That lets the meshpoint service bring Tailscale up or down and change its settings, so only grant it
+if dashboard administrators should have that control. Without it the button reports the command.
 
 ## Using it
 
@@ -41,6 +75,7 @@ plugins:
     gain_db: 30              # omit for automatic gain
     ppm: 0
     frequency_mhz: 100
+    bias_tee: false          # antenna power at start; set from the tab
 ```
 
 Network load is 16 bits per sample: about 16 Mbit/s at 1.024 MS/s and 38 Mbit/s at 2.4 MS/s. Over a
