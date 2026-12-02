@@ -202,7 +202,7 @@ class IqRelay:
         if self._client_writer is not None or self._closing:
             self.stats["rejected_clients"] += 1
             logger.info("rtltcp: refused %s (one client at a time)", address)
-            writer.close()
+            await self._close_client(writer)
             return
         self._client_writer = writer
         self.client = {"address": address, "since": time.time()}
@@ -218,4 +218,13 @@ class IqRelay:
                 self._client_writer = None
                 self.client = None
                 logger.info("rtltcp: client disconnected (%s)", address)
-            writer.close()
+            await self._close_client(writer)
+
+    @staticmethod
+    async def _close_client(writer: asyncio.StreamWriter) -> None:
+        """Close and wait, so a reset connection's error is collected instead of logged by asyncio."""
+        writer.close()
+        try:
+            await asyncio.wait_for(writer.wait_closed(), 2.0)
+        except (asyncio.TimeoutError, ConnectionError, OSError):
+            pass
