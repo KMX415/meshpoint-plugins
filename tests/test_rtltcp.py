@@ -4,12 +4,14 @@ No radio hardware: the end-to-end test runs a fake ``rtl_tcp`` that really liste
 like rtl_tcp 2.0, ignores SIGTERM.
 """
 import asyncio
+import base64
 import http.server
 import json
 import os
 import socket
 import socketserver
 import stat
+import struct
 import sys
 import tempfile
 import textwrap
@@ -29,7 +31,7 @@ from src.api.auth.jwt_session import JwtSessionService
 from src.audio import sdr_registry
 
 from apps.rtltcp.backend import listener as lmod
-from apps.rtltcp.backend import dongle, netinfo, routes, tailscale
+from apps.rtltcp.backend import dongle, netinfo, relay, routes, tailscale
 from apps.rtltcp.backend.listener import RtlTcpListener
 
 # /proc/net/tcp sample: a listener on 127.0.0.1:1234 (0x04D2), one client from 192.168.1.5:50000,
@@ -135,15 +137,17 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual((listener.bind, listener.port, listener.ppm), ("tailscale", 5555, -3))
         self.assertTrue(listener.status()["keep_running"])
 
-    def test_command_sets_starting_values_and_never_enables_bias_tee(self):
-        listener = RtlTcpListener(port=5555, sample_rate=2_048_000, gain_db=30, ppm=-3, frequency_mhz=433.92)
-        cmd = listener.command("127.0.0.1")
-        self.assertEqual(cmd, ["rtl_tcp", "-a", "127.0.0.1", "-p", "5555", "-f", "433920000", "-s", "2048000",
+    def test_rtl_tcp_listens_privately_with_the_starting_values(self):
+        listener = RtlTcpListener(bind="all", port=5555, sample_rate=2_048_000, gain_db=30, ppm=-3,
+                                  frequency_mhz=433.92)
+        cmd = listener.command(40123)
+        self.assertEqual(cmd, ["rtl_tcp", "-a", "127.0.0.1", "-p", "40123", "-f", "433920000", "-s", "2048000",
                                "-P", "-3", "-g", "30"])
-        self.assertNotIn("-T", RtlTcpListener().command("0.0.0.0"))
+        self.assertNotIn("-T", RtlTcpListener().command(40123))
 
     def test_bias_tee_adds_dash_t_and_only_a_real_true_enables_it(self):
-        self.assertIn("-T", RtlTcpListener(bias_tee=True).command("127.0.0.1"))
+        self.assertIn("-T", RtlTcpListener(bias_tee=True).command(40123))
+        self.assertNotIn("-T", RtlTcpListener(bias_tee=True).command(40123, bias_ok=False))
         self.assertFalse(RtlTcpListener.from_config({"bias_tee": "yes"}).bias_tee)
         self.assertTrue(RtlTcpListener.from_config({"bias_tee": True}).bias_tee)
 
@@ -188,19 +192,38 @@ class ConfigTests(unittest.TestCase):
 
 FAKE_RTL_TCP = textwrap.dedent("""\
     #!{python}
-    # Fake rtl_tcp: listens on -a/-p, serves zeros to each client, and ignores SIGTERM like rtl_tcp 2.0.
-    import signal, socket, sys, threading
+    # Fake rtl_tcp: listens on -a/-p, streams a ramp to each client, logs the 5-byte commands it receives
+    # (hex, one per line, to $FAKE_RTL_TCP_LOG), and ignores SIGTERM like rtl_tcp 2.0.
+    import os, signal, socket, sys, threading
+    log = os.environ.get("FAKE_RTL_TCP_LOG")
     args = sys.argv[1:]
     addr, port = args[args.index("-a") + 1], int(args[args.index("-p") + 1])
     signal.signal(signal.SIGTERM, lambda *a: sys.stderr.write("Signal caught, exiting!\\n"))
     srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((addr, port)); srv.listen(1)
     print("listening...")
-    def serve(conn):
+    def commands(conn):
+        buf = b""
         try:
-            conn.sendall(b"RTL0" + bytes(8))
             while True:
-                conn.sendall(bytes(4096))
+                data = conn.recv(64)
+                if not data:
+                    return
+                buf += data
+                while len(buf) >= 5:
+                    if log:
+                        with open(log, "a") as fh:
+                            fh.write(buf[:5].hex() + "\\n")
+                    buf = buf[5:]
+        except OSError:
+            pass
+    def serve(conn):
+        threading.Thread(target=commands, args=(conn,), daemon=True).start()
+        try:
+            conn.sendall(b"RTL0" + bytes([0, 0, 0, 6, 0, 0, 0, 29]))
+            ramp = bytes(range(256)) * 16
+            while True:
+                conn.sendall(ramp)
         except OSError:
             pass
     while True:
@@ -235,9 +258,24 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.dongle.start()
         self.addCleanup(self.dongle.stop)
         self.port = free_port()
+        self.cmd_log = Path(tmp.name) / "commands.log"
+        env = mock.patch.dict(os.environ, {"FAKE_RTL_TCP_LOG": str(self.cmd_log)})
+        env.start()
+        self.addCleanup(env.stop)
 
     def tearDown(self):
         sdr_registry._owner = None
+
+    def logged_commands(self):
+        return self.cmd_log.read_text().split() if self.cmd_log.exists() else []
+
+    async def wait_for(self, check, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if check():
+                return True
+            await asyncio.sleep(0.05)
+        return False
 
     async def test_serves_reports_clients_and_stops_despite_ignored_sigterm(self):
         listener = RtlTcpListener(port=self.port)
@@ -250,15 +288,27 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((st["address"], st["clients"]), ("127.0.0.1", []))
 
             reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
-            self.assertEqual((await reader.readexactly(4)), b"RTL0")
-            for _ in range(20):
-                st = listener.status()
-                if st["clients"]:
-                    break
-                await asyncio.sleep(0.05)
-            self.assertEqual(len(st["clients"]), 1)
+            self.assertEqual(await reader.readexactly(12), b"RTL0" + bytes([0, 0, 0, 6, 0, 0, 0, 29]))
+            self.assertEqual(len(await reader.readexactly(65536)), 65536)        # I/Q is relayed
+            self.assertTrue(await self.wait_for(lambda: listener.status()["clients"]))
+            st = listener.status()
             self.assertTrue(st["clients"][0]["address"].startswith("127.0.0.1:"))
             self.assertGreater(listener._last_client_at, 0)
+
+            # one client at a time: a second connection is closed
+            r2, w2 = await asyncio.open_connection("127.0.0.1", self.port)
+            self.assertEqual(await asyncio.wait_for(r2.read(12), 3), b"")
+            w2.close()
+
+            # a retune is forwarded to rtl_tcp and becomes the tuning the waterfall is labelled with
+            writer.write(struct.pack(">BI", relay.CMD_SET_FREQ, 906_875_000))
+            writer.write(struct.pack(">BI", relay.CMD_SET_SAMPLE_RATE, 2_048_000))
+            await writer.drain()
+            self.assertTrue(await self.wait_for(lambda: len(self.logged_commands()) >= 2))
+            self.assertEqual(self.logged_commands()[:2],
+                             ["01" + format(906_875_000, "08x"), "02" + format(2_048_000, "08x")])
+            st = listener.status()
+            self.assertEqual((st["tuned_hz"], st["tuned_sample_rate"]), (906_875_000, 2_048_000))
             writer.close()
         finally:
             started = time.monotonic()
@@ -268,6 +318,51 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(time.monotonic() - started, 5)
         self.assertEqual(self.biast_log.read_text().split(), ["-b", "0"])   # antenna power off at stop
         self.assertEqual(listener.status()["bias_tee_note"], "antenna power switched off at stop")
+
+    async def test_waterfall_snapshots_carry_the_current_tuning(self):
+        listener = RtlTcpListener(port=self.port, frequency_mhz=433.92)
+        await listener.start()
+        try:
+            self.assertEqual(listener.iq(0)["rows"], [])          # asking turns sampling on
+            self.assertTrue(await self.wait_for(lambda: listener.iq(0)["rows"]))
+            row = listener.iq(0)["rows"][0]
+            self.assertEqual((row["center_hz"], row["sample_rate"]), (433_920_000, 1_024_000))
+            data = base64.b64decode(row["iq"])
+            self.assertEqual(len(data), relay.SNAPSHOT_BYTES)
+            self.assertEqual(data[0] % 2, 0)                       # starts on an I byte (ramp: I bytes are even)
+
+            reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+            await reader.readexactly(12)
+            writer.write(struct.pack(">BI", relay.CMD_SET_FREQ, 915_000_000))
+            await writer.drain()
+            last = listener.iq(0)["rows"][-1]["seq"]
+
+            def retuned():
+                rows = listener.iq(last)["rows"]
+                return rows and rows[-1]["center_hz"] == 915_000_000
+            self.assertTrue(await self.wait_for(retuned))
+            self.assertEqual(listener.iq(0)["center_hz"], 915_000_000)
+            writer.close()
+        finally:
+            await listener.stop()
+        self.assertEqual(listener.iq(0), {"running": False, "center_hz": None, "sample_rate": None, "rows": []})
+
+    async def test_generic_dongle_blocks_a_client_bias_tee_command(self):
+        listener = RtlTcpListener(port=self.port)
+        with mock.patch.object(dongle, "describe", return_value=GENERIC):
+            await listener.start()
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+            await reader.readexactly(12)
+            writer.write(struct.pack(">BI", relay.CMD_SET_BIAS_TEE, 1))
+            writer.write(struct.pack(">BI", relay.CMD_SET_FREQ, 100_000_000))
+            await writer.drain()
+            self.assertTrue(await self.wait_for(lambda: self.logged_commands()))
+            self.assertEqual(self.logged_commands(), ["01" + format(100_000_000, "08x")])
+            self.assertEqual(listener.status()["relay"]["blocked_bias_commands"], 1)
+            writer.close()
+        finally:
+            await listener.stop()
 
     async def test_bias_tee_start_passes_dash_t(self):
         listener = RtlTcpListener(port=self.port, bias_tee=True)
@@ -344,14 +439,53 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("exited", listener.status()["last_error"])
 
 
+class RelayUnitTests(unittest.TestCase):
+    def test_snapshots_start_on_an_i_byte_after_an_odd_chunk(self):
+        r = relay.IqRelay(100_000_000, 1_024_000, allow_bias_command=False)
+        r._sample(b"\x01", time.monotonic())          # nobody watching yet; stream position is now odd
+        r._viewer_at = time.monotonic()
+        r._sample(bytes(range(256)) * 64, time.monotonic())
+        rows = r.snapshots_since(0)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(base64.b64decode(rows[0]["iq"])[:2], bytes([1, 2]))   # absolute positions 2 and 3
+
+    def test_no_sampling_without_a_viewer(self):
+        r = relay.IqRelay(100_000_000, 1_024_000, allow_bias_command=False)
+        r._sample(bytes(relay.SNAPSHOT_BYTES * 2), time.monotonic())
+        self.assertEqual(len(r._snapshots), 0)
+
+    def test_retune_discards_a_partial_snapshot_and_holds(self):
+        r = relay.IqRelay(100_000_000, 1_024_000, allow_bias_command=True)
+        r._up_writer = mock.Mock()
+        r._viewer_at = time.monotonic()
+        r._sample(bytes(100), time.monotonic())
+        self.assertIsNotNone(r._collect)
+        self.assertTrue(r.handle_command(struct.pack(">BI", relay.CMD_SET_FREQ, 144_390_000)))
+        self.assertIsNone(r._collect)
+        self.assertEqual(r.center_hz, 144_390_000)
+        r._sample(bytes(relay.SNAPSHOT_BYTES), time.monotonic())        # inside the hold: not sampled
+        self.assertEqual(len(r._snapshots), 0)
+        r._up_writer.write.assert_called_once_with(struct.pack(">BI", relay.CMD_SET_FREQ, 144_390_000))
+
+    def test_bias_command_forwarded_only_when_allowed(self):
+        cmd = struct.pack(">BI", relay.CMD_SET_BIAS_TEE, 1)
+        blocked = relay.IqRelay(1, 1_024_000, allow_bias_command=False)
+        blocked._up_writer = mock.Mock()
+        self.assertFalse(blocked.handle_command(cmd))
+        blocked._up_writer.write.assert_not_called()
+        allowed = relay.IqRelay(1, 1_024_000, allow_bias_command=True)
+        allowed._up_writer = mock.Mock()
+        self.assertTrue(allowed.handle_command(cmd))
+        allowed._up_writer.write.assert_called_once_with(cmd)
+
+
 class IdleTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_connected_client_keeps_the_server_up(self):
         listener = RtlTcpListener()
         listener._proc = mock.Mock(returncode=None, pid=1)
         listener._last_poll_at = time.monotonic() - 10_000          # nobody watching the tab
-        with mock.patch.object(netinfo, "process_tcp",
-                               return_value={"listening": True, "clients": [("100.64.0.9", 4000)]}), \
-                mock.patch.object(lmod, "_IDLE_CHECK_SECS", 0.01), \
+        listener._relay = mock.Mock(client={"address": "100.64.0.9:4000", "since": time.time()})
+        with mock.patch.object(lmod, "_IDLE_CHECK_SECS", 0.01), \
                 mock.patch.object(listener, "_stop_locked", mock.AsyncMock()) as stop:
             task = asyncio.create_task(listener._idle_watchdog())
             await asyncio.sleep(0.1)
@@ -363,8 +497,8 @@ class IdleTests(unittest.IsolatedAsyncioTestCase):
         listener = RtlTcpListener()
         listener._proc = mock.Mock(returncode=None, pid=1)
         listener._last_poll_at = listener._last_client_at = time.monotonic() - 10_000
-        with mock.patch.object(netinfo, "process_tcp", return_value={"listening": True, "clients": []}), \
-                mock.patch.object(lmod, "_IDLE_CHECK_SECS", 0.01), \
+        listener._relay = mock.Mock(client=None)
+        with mock.patch.object(lmod, "_IDLE_CHECK_SECS", 0.01), \
                 mock.patch.object(listener, "_stop_locked", mock.AsyncMock()) as stop:
             await asyncio.wait_for(listener._idle_watchdog(), 2)
             stop.assert_awaited_once()
