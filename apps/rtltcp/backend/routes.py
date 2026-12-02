@@ -1,11 +1,13 @@
-"""rtl_tcp endpoints: status / start / stop / keep-running / bind.
+"""rtl_tcp endpoints: status / start / stop / keep-running / bind / bias-tee / tailscale/start.
 
-Changing who can connect (``PUT /bind``) is admin-only, audited, saved to local.yaml as
-``plugins.rtltcp.bind``, and refused while the server runs.
+Changing who can connect (``PUT /bind``) or antenna power (``PUT /bias-tee``) is admin-only, audited,
+saved to local.yaml (``plugins.rtltcp.bind`` / ``.bias_tee``), and refused while the server runs.
+``POST /tailscale/start`` brings Tailscale up (admin-only, audited); see ``tailscale.py``.
 """
 
 from __future__ import annotations
 
+import asyncio
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -17,6 +19,7 @@ from src.api.auth.dependencies import require_admin
 from src.api.auth.jwt_session import SessionClaims
 
 from .listener import RtlTcpListener
+from .tailscale import TailscaleError
 
 router = APIRouter(prefix="/api/rtltcp", tags=["rtltcp"])
 
@@ -90,6 +93,10 @@ def _persist_bind(value: str) -> None:
     _persist_setting("bind", value)
 
 
+def _persist_bias_tee(value: bool) -> None:
+    _persist_setting("bias_tee", bool(value))
+
+
 class KeepRunningRequest(BaseModel):
     keep_running: StrictBool
 
@@ -139,3 +146,47 @@ async def set_bind(
             raise HTTPException(403, str(exc)) from exc
     listener.set_bind(req.bind)
     return listener.status()
+
+
+class BiasTeeRequest(BaseModel):
+    bias_tee: StrictBool
+
+
+@router.put("/bias-tee")
+async def set_bias_tee(
+    req: BiasTeeRequest,
+    _claims: SessionClaims = Depends(require_admin),
+    audit: AuditLogWriter = Depends(get_audit_writer),
+):
+    """Antenna power (bias tee) at the next start: DC on the antenna connector for an LNA or active antenna."""
+    listener = _require_listener()
+    if listener.running:
+        raise HTTPException(409, "Stop the server before changing antenna power")
+    with audit.timed_action(
+        user=_claims.subject,
+        action="config.plugin_update",
+        params={"plugin_id": "rtltcp", "bias_tee": req.bias_tee},
+    ):
+        try:
+            _persist_bias_tee(req.bias_tee)
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from exc
+    listener.set_bias_tee(req.bias_tee)
+    return listener.status()
+
+
+@router.post("/tailscale/start")
+async def start_tailscale(
+    _claims: SessionClaims = Depends(require_admin),
+    audit: AuditLogWriter = Depends(get_audit_writer),
+):
+    """Bring Tailscale up. The response's ``tailscale_start.auth_url``, when set, is a login link to open."""
+    listener = _require_listener()
+    with audit.timed_action(user=_claims.subject, action="rtltcp.tailscale_start", params={"plugin_id": "rtltcp"}):
+        try:
+            result = await asyncio.to_thread(listener.tailscale.start)
+        except TailscaleError as exc:
+            raise HTTPException(503, str(exc)) from exc
+    status = listener.status()
+    status["tailscale_start"] = result
+    return status

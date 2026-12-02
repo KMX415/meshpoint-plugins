@@ -11,6 +11,10 @@ no authentication and no encryption, so *where it listens* decides who can use i
 The choice can only change while the server is stopped. A bad configured value falls back to
 ``localhost``: it never widens access by mistake.
 
+Antenna power (bias tee): with ``bias_tee`` on, rtl_tcp starts with ``-T``. A client can also switch it
+on itself, so every stop runs ``rtl_biast -b 0`` (while the dongle is still claimed) to leave the
+antenna connector unpowered for whichever receiver uses the dongle next.
+
 rtl_tcp's status lines go to stdout, which is block-buffered on a pipe, so they arrive late or never.
 Listening state and connected clients are read from /proc/net/tcp instead (sockets owned by the
 rtl_tcp process). rtl_tcp 2.0 catches SIGTERM without exiting, so stopping escalates to SIGKILL.
@@ -33,6 +37,7 @@ from typing import Optional
 from src.audio import sdr_registry
 
 from . import netinfo
+from .tailscale import TailscaleClient
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +52,7 @@ _LISTEN_WAIT_SECS = 4.0
 _DEVICE_SETTLE_SECS = 0.4
 _START_RETRIES = 3
 _TERM_GRACE_SECS = 1.5
+_BIAS_OFF_TIMEOUT_SECS = 8.0
 _OWNER = "rtltcp"
 
 _ERROR_RE = re.compile(r"failed|error|cannot|could not|invalid|no supported|usb_|in use", re.IGNORECASE)
@@ -57,8 +63,9 @@ class RtlTcpListener:
 
     def __init__(self, bind: str = DEFAULT_BIND, port: int = DEFAULT_PORT, sample_rate: int = DEFAULT_SAMPLE_RATE,
                  gain_db: Optional[float] = None, ppm: int = 0, frequency_mhz: Optional[float] = None,
-                 keep_running: bool = False) -> None:
+                 keep_running: bool = False, bias_tee: bool = False) -> None:
         self.bind = self.validate_bind(bind)
+        self.bias_tee = bias_tee is True
         self.port = self.validate_port(port)
         self.sample_rate = self.validate_sample_rate(sample_rate)
         self.gain_db = None if gain_db is None else self.validate_gain(gain_db)
@@ -78,6 +85,8 @@ class RtlTcpListener:
         self._started_at: Optional[float] = None
         self._clients: dict = {}          # "ip:port" -> first seen (epoch s)
         self._listening = False
+        self._bias_note = ""              # outcome of the last switch-off at stop
+        self.tailscale = TailscaleClient()
 
     @classmethod
     def from_config(cls, cfg: dict) -> "RtlTcpListener":
@@ -95,7 +104,7 @@ class RtlTcpListener:
                 logger.warning("rtltcp: ignoring plugins.rtltcp.%s (%s)", key, exc)
                 continue
             kwargs[key] = value
-        return cls(keep_running=cfg.get("keep_running") is True, **kwargs)
+        return cls(keep_running=cfg.get("keep_running") is True, bias_tee=cfg.get("bias_tee") is True, **kwargs)
 
     # -- validation -------------------------------------------------------------------------
 
@@ -165,6 +174,12 @@ class RtlTcpListener:
             raise ValueError("Stop the server before changing who can connect")
         self.bind = bind
 
+    def set_bias_tee(self, value: bool) -> None:
+        """Antenna power at the next start. Only while stopped: rtl_tcp applies -T at startup only."""
+        if self.running:
+            raise ValueError("Stop the server before changing antenna power")
+        self.bias_tee = bool(value)
+
     def set_keep_running(self, value: bool) -> None:
         """Switch keep-running on/off, effective immediately. Call from the event loop."""
         self._keep_running = bool(value)
@@ -211,6 +226,9 @@ class RtlTcpListener:
             "address": self._bound_address if self.running else None,
             "port": self.port,
             "tailscale_address": tailscale,
+            "tailscale": self.tailscale.status(),
+            "bias_tee": self.bias_tee,
+            "bias_tee_note": self._bias_note,
             "sample_rate": self.sample_rate,
             "gain_db": self.gain_db,
             "ppm": self.ppm,
@@ -228,7 +246,9 @@ class RtlTcpListener:
                "-s", str(self.sample_rate), "-P", str(self.ppm)]
         if self.gain_db is not None:
             cmd += ["-g", "%g" % self.gain_db]
-        return cmd   # never -T: the plugin does not switch on antenna power
+        if self.bias_tee:
+            cmd.append("-T")
+        return cmd
 
     async def start(self) -> None:
         """Raises RuntimeError if rtl_tcp is missing, Tailscale is down (tailscale mode), the dongle
@@ -244,6 +264,7 @@ class RtlTcpListener:
                 await self._start_locked_retrying(address)
             except Exception:
                 await self._stop_locked_no_release()
+                await self._bias_off()
                 sdr_registry.release(_OWNER)
                 raise
 
@@ -296,8 +317,34 @@ class RtlTcpListener:
         raise RuntimeError("rtl_tcp did not start listening on %s:%d: %s" % (address, self.port, self._last_error))
 
     async def _stop_locked(self) -> None:
+        had_process = self._proc is not None
         await self._stop_locked_no_release()
+        if had_process:
+            await self._bias_off()
         sdr_registry.release(_OWNER)
+
+    async def _bias_off(self) -> None:
+        """Switch antenna power off after rtl_tcp exits (a client may have turned it on). Best effort."""
+        if shutil.which("rtl_biast") is None:
+            self._bias_note = "rtl_biast not found: antenna power may still be on"
+            logger.warning("rtltcp: %s", self._bias_note)
+            return
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "rtl_biast", "-b", "0", stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+            try:
+                _, err = await asyncio.wait_for(proc.communicate(), timeout=_BIAS_OFF_TIMEOUT_SECS)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                raise RuntimeError("rtl_biast timed out")
+            if proc.returncode != 0:
+                lines = err.decode(errors="replace").strip().splitlines()
+                raise RuntimeError(lines[-1] if lines else "rtl_biast exited with code %s" % proc.returncode)
+            self._bias_note = "antenna power switched off at stop"
+        except (OSError, RuntimeError) as exc:
+            self._bias_note = "could not switch antenna power off: %s" % exc
+            logger.warning("rtltcp: %s", self._bias_note)
 
     async def _stop_locked_no_release(self) -> None:
         proc, self._proc = self._proc, None

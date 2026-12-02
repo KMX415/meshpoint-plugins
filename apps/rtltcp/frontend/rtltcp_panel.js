@@ -6,6 +6,10 @@
  *   tailscale  -- devices on your Tailscale network
  *   all        -- anyone who can reach this device on the network
  * The choice is saved (PUT /api/rtltcp/bind) and can only change while stopped.
+ *
+ * Antenna power (bias tee) is a setting for the next start (PUT /api/rtltcp/bias-tee); the server
+ * switches it off again at every stop. "Start Tailscale" (POST /api/rtltcp/tailscale/start) brings
+ * Tailscale up, or returns a login link to open when this device is logged out.
  */
 (function () {
     'use strict';
@@ -67,12 +71,22 @@
                                     </select>
                                 </label>
                                 <label class="pager-idle-toggle"
+                                       title="Put DC power on the antenna connector (bias tee) for an LNA or active antenna. Applied at start; switched off at every stop.">
+                                    <input type="checkbox" data-rt-bias> Antenna power (bias tee)
+                                </label>
+                                <label class="pager-idle-toggle"
                                        title="Keep serving with this tab closed and no client connected (no 10-minute auto-stop). Holds the RTL-SDR dongle until you press Stop.">
                                     <input type="checkbox" data-rt-keep> Keep running
                                 </label>
                                 <button class="terminal-button" type="button" data-rt-start>Start server</button>
                                 <button class="terminal-button" type="button" data-rt-stop>Stop</button>
                             </div>
+                            <div class="pager-actions" data-rt-ts-row>
+                                <span data-rt-ts-text>Tailscale: checking...</span>
+                                <button class="terminal-button" type="button" data-rt-ts-start style="display:none">Start Tailscale</button>
+                                <a data-rt-ts-login target="_blank" rel="noopener noreferrer" style="display:none">Log this device in to Tailscale</a>
+                            </div>
+                            <p data-rt-ts-msg style="display:none"></p>
                             <p data-rt-warning style="display:none; color: var(--color-warning, #e0a030)"></p>
                         </div>
                     </div>
@@ -98,6 +112,12 @@
             const bind = root.querySelector('[data-rt-bind]');
             bind.disabled = readOnly;
             bind.addEventListener('change', () => this._setBind(bind));
+            const bias = root.querySelector('[data-rt-bias]');
+            bias.disabled = readOnly;
+            bias.addEventListener('change', () => this._setBias(bias));
+            const tsBtn = root.querySelector('[data-rt-ts-start]');
+            tsBtn.disabled = readOnly;
+            tsBtn.addEventListener('click', () => this._startTailscale(tsBtn));
             const keep = root.querySelector('[data-rt-keep]');
             keep.disabled = readOnly;
             keep.addEventListener('change', () => this._put('keep-running', { keep_running: keep.checked }));
@@ -175,6 +195,70 @@
             if (!(await this._put('bind', { bind: value }))) select.value = previous;
         }
 
+        async _setBias(box) {
+            if (box.checked && !window.confirm(
+                'Antenna power puts DC voltage (about 4.5 V) on the antenna connector at the next start.\n\n' +
+                'Use it only with an LNA or active antenna that needs it. It can damage equipment that ' +
+                'does not expect DC, and a short on the antenna side can damage the dongle.\n\nTurn it on?')) {
+                box.checked = false;
+                return;
+            }
+            if (!(await this._put('bias-tee', { bias_tee: box.checked }))) box.checked = !box.checked;
+        }
+
+        async _startTailscale(btn) {
+            const msg = this._root.querySelector('[data-rt-ts-msg]');
+            btn.disabled = true;
+            msg.style.display = '';
+            msg.textContent = 'Starting Tailscale...';
+            try {
+                const res = await fetch(`${API}/tailscale/start`, { method: 'POST' });
+                const body = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    msg.textContent = body.detail || `HTTP ${res.status}`;
+                    return;
+                }
+                const result = body.tailscale_start || {};
+                msg.textContent = result.auth_url
+                    ? 'This device needs to log in to Tailscale: open the login link, sign in, then come back.'
+                    : `Tailscale: ${result.state || 'starting'}`;
+                this._render(body);
+            } catch (e) {
+                msg.textContent = `error -- ${e.message || e}`;
+            } finally {
+                btn.disabled = !!window.meshpointReadOnly;
+            }
+        }
+
+        _renderTailscale(status) {
+            const ts = status.tailscale || {};
+            const text = this._root.querySelector('[data-rt-ts-text]');
+            const btn = this._root.querySelector('[data-rt-ts-start]');
+            const login = this._root.querySelector('[data-rt-ts-login]');
+            const labels = {
+                Running: 'running', Starting: 'starting', Stopped: 'stopped', NeedsLogin: 'logged out',
+                NeedsMachineAuth: 'waiting for approval in the admin console', NoState: 'starting',
+            };
+            let state;
+            if (!ts.daemon) state = 'not running (tailscaled service is stopped)';
+            else state = labels[ts.state] || ts.state || 'unknown';
+            const ip = (ts.ips || [])[0] || status.tailscale_address;
+            text.textContent = ts.state === 'Running' && ip ? `Tailscale: running (${ip})` : `Tailscale: ${state}`;
+            const up = ts.state === 'Running' || ts.state === 'Starting';
+            btn.style.display = up ? 'none' : '';
+            if (ts.auth_url && /^https:\/\//.test(ts.auth_url)) {
+                login.href = ts.auth_url;
+                login.style.display = '';
+            } else {
+                login.removeAttribute('href');
+                login.style.display = 'none';
+            }
+            if (up) {
+                const msg = this._root.querySelector('[data-rt-ts-msg]');
+                msg.style.display = 'none';
+            }
+        }
+
         _setText(text) {
             const el = this._root.querySelector('[data-rt-status]');
             if (el) el.textContent = text;
@@ -189,7 +273,10 @@
 
             let text = 'idle';
             if (error) text = `error -- ${error}`;
-            else if (status.running) text = `serving on ${status.address}:${status.port} -- ${BIND_LABELS[status.bind] || status.bind}`;
+            else if (status.running) {
+                text = `serving on ${status.address}:${status.port} -- ${BIND_LABELS[status.bind] || status.bind}`;
+                if (status.bias_tee) text += ' -- antenna power ON';
+            }
             else if (busyOwner) text = `busy -- the dongle is in use by ${OWNER_LABELS[busyOwner] || busyOwner}`;
             else if (status.last_error) text = `stopped -- ${status.last_error}`;
             this._setText(text);
@@ -210,6 +297,13 @@
             const keep = this._root.querySelector('[data-rt-keep]');
             if (document.activeElement !== keep) keep.checked = !!status.keep_running;
 
+            const bias = this._root.querySelector('[data-rt-bias]');
+            if (document.activeElement !== bias) bias.checked = !!status.bias_tee;
+            bias.disabled = readOnly || !!status.running;
+            bias.parentElement.title = status.running
+                ? 'Stop the server to change antenna power'
+                : 'Put DC power on the antenna connector (bias tee) for an LNA or active antenna. Applied at start; switched off at every stop.';
+
             const warning = this._root.querySelector('[data-rt-warning]');
             if (status.bind === 'all') {
                 warning.style.display = '';
@@ -219,6 +313,7 @@
                 warning.style.display = 'none';
             }
 
+            this._renderTailscale(status);
             this._renderHowTo(status);
             this._renderClients(status);
         }

@@ -4,12 +4,16 @@ No radio hardware: the end-to-end test runs a fake ``rtl_tcp`` that really liste
 like rtl_tcp 2.0, ignores SIGTERM.
 """
 import asyncio
+import http.server
+import json
 import os
 import socket
+import socketserver
 import stat
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -25,7 +29,7 @@ from src.api.auth.jwt_session import JwtSessionService
 from src.audio import sdr_registry
 
 from apps.rtltcp.backend import listener as lmod
-from apps.rtltcp.backend import netinfo, routes
+from apps.rtltcp.backend import netinfo, routes, tailscale
 from apps.rtltcp.backend.listener import RtlTcpListener
 
 # /proc/net/tcp sample: a listener on 127.0.0.1:1234 (0x04D2), one client from 192.168.1.5:50000,
@@ -88,6 +92,19 @@ class ConfigTests(unittest.TestCase):
                                "-P", "-3", "-g", "30"])
         self.assertNotIn("-T", RtlTcpListener().command("0.0.0.0"))
 
+    def test_bias_tee_adds_dash_t_and_only_a_real_true_enables_it(self):
+        self.assertIn("-T", RtlTcpListener(bias_tee=True).command("127.0.0.1"))
+        self.assertFalse(RtlTcpListener.from_config({"bias_tee": "yes"}).bias_tee)
+        self.assertTrue(RtlTcpListener.from_config({"bias_tee": True}).bias_tee)
+
+    def test_bias_tee_cannot_change_while_running(self):
+        listener = RtlTcpListener()
+        listener.set_bias_tee(True)
+        listener._proc = mock.Mock(returncode=None, pid=1)
+        with self.assertRaises(ValueError):
+            listener.set_bias_tee(False)
+        self.assertTrue(listener.bias_tee)
+
     def test_tailscale_mode_needs_tailscale(self):
         with mock.patch.object(netinfo, "tailscale_ipv4", return_value=None):
             with self.assertRaises(RuntimeError):
@@ -146,6 +163,10 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         exe = Path(tmp.name) / "rtl_tcp"
         exe.write_text(FAKE_RTL_TCP.format(python=sys.executable))
         exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+        self.biast_log = Path(tmp.name) / "biast.log"
+        biast = Path(tmp.name) / "rtl_biast"
+        biast.write_text("#!/bin/sh\necho \"$@\" >> %s\n" % self.biast_log)
+        biast.chmod(biast.stat().st_mode | stat.S_IEXEC)
         patcher = mock.patch.dict(os.environ, {"PATH": tmp.name + os.pathsep + os.environ.get("PATH", "")})
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -181,6 +202,28 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(listener.running)
         self.assertIsNone(sdr_registry.current_owner())
         self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(self.biast_log.read_text().split(), ["-b", "0"])   # antenna power off at stop
+        self.assertEqual(listener.status()["bias_tee_note"], "antenna power switched off at stop")
+
+    async def test_bias_tee_start_passes_dash_t(self):
+        listener = RtlTcpListener(port=self.port, bias_tee=True)
+        await listener.start()
+        try:
+            with open("/proc/%d/cmdline" % listener._proc.pid, "rb") as fh:
+                self.assertIn(b"-T", fh.read().split(b"\0"))
+            self.assertTrue(listener.status()["bias_tee"])
+        finally:
+            await listener.stop()
+        self.assertEqual(self.biast_log.read_text().split(), ["-b", "0"])
+
+    async def test_missing_rtl_biast_is_reported(self):
+        listener = RtlTcpListener(port=self.port)
+        await listener.start()
+        real_which = lmod.shutil.which
+        with mock.patch.object(lmod.shutil, "which", lambda name: None if name == "rtl_biast" else real_which(name)):
+            await listener.stop()
+        self.assertIn("rtl_biast not found", listener.status()["bias_tee_note"])
+        self.assertIsNone(sdr_registry.current_owner())
 
     async def test_refuses_when_another_receiver_holds_the_dongle(self):
         sdr_registry._owner = "rtl433"
@@ -248,6 +291,108 @@ class IdleTests(unittest.IsolatedAsyncioTestCase):
             stop.assert_awaited_once()
 
 
+class _FakeTailscaled:
+    """tailscaled's local API on a unix socket: just the calls the plugin makes."""
+
+    def __init__(self, path, state="Running", writable=True):
+        self.state, self.writable, self.auth_url, self.calls = state, writable, "", []
+        fake = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _reply(self, code, body=b"{}"):
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                fake.calls.append(("GET", self.path))
+                ips = ["100.64.0.7", "fd7a::1"] if fake.state == "Running" else []
+                self._reply(200, json.dumps({"BackendState": fake.state, "AuthURL": fake.auth_url,
+                                             "TailscaleIPs": ips}).encode())
+
+            def _write(self, method):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"null")
+                fake.calls.append((method, self.path, body, self.headers.get("Sec-Tailscale")))
+                if not fake.writable:
+                    return self._reply(403, b"access denied")
+                if self.path.endswith("/prefs") and body.get("WantRunning"):
+                    fake.state = "Running"
+                elif self.path.endswith("/login-interactive"):
+                    fake.auth_url = "https://login.tailscale.com/a/abc123"
+                self._reply(200)
+
+            def do_PATCH(self):
+                self._write("PATCH")
+
+            def do_POST(self):
+                self._write("POST")
+
+        self.server = socketserver.ThreadingUnixStreamServer(path, Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class TailscaleTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = os.path.join(tmp.name, "tailscaled.sock")
+        self.client = tailscale.TailscaleClient([os.path.join(tmp.name, "missing.sock"), self.path])
+
+    def fake(self, **kw):
+        fake = _FakeTailscaled(self.path, **kw)
+        self.addCleanup(fake.close)
+        return fake
+
+    def test_status_reads_state_and_ipv4(self):
+        self.fake()
+        self.assertEqual(self.client.status(), {"daemon": True, "state": "Running", "auth_url": "",
+                                                "ips": ["100.64.0.7"]})
+
+    def test_running_is_left_alone(self):
+        fake = self.fake()
+        self.assertEqual(self.client.start(), {"state": "Running", "auth_url": ""})
+        self.assertFalse([c for c in fake.calls if c[0] != "GET"])
+
+    def test_stopped_sets_want_running_and_nothing_else(self):
+        fake = self.fake(state="Stopped")
+        self.assertEqual(self.client.start()["state"], "Running")
+        writes = [c for c in fake.calls if c[0] != "GET"]
+        self.assertEqual(writes, [("PATCH", "/localapi/v0/prefs", {"WantRunningSet": True, "WantRunning": True},
+                                   "localapi")])
+
+    def test_logged_out_returns_a_login_link(self):
+        fake = self.fake(state="NeedsLogin")
+        result = self.client.start()
+        self.assertEqual(result["auth_url"], "https://login.tailscale.com/a/abc123")
+        self.assertIn(("POST", "/localapi/v0/login-interactive", None, "localapi"), fake.calls)
+
+    def test_no_permission_names_the_operator_command(self):
+        self.fake(state="Stopped", writable=False)
+        with self.assertRaises(tailscale.TailscaleError) as ctx:
+            self.client.start()
+        self.assertIn("sudo tailscale set --operator=meshpoint", str(ctx.exception))
+
+    def test_daemon_down_names_the_start_command(self):
+        self.assertEqual(self.client.status()["daemon"], False)
+        with self.assertRaises(tailscale.TailscaleError) as ctx:
+            self.client.start()
+        self.assertIn("systemctl start tailscaled", str(ctx.exception))
+
+    def test_machine_awaiting_approval_is_explained(self):
+        self.fake(state="NeedsMachineAuth")
+        with self.assertRaises(tailscale.TailscaleError):
+            self.client.start()
+
+
 class BindRouteTests(unittest.TestCase):
     def test_bind_auth_persistence_validation_and_running_refusal(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -287,6 +432,35 @@ class BindRouteTests(unittest.TestCase):
 
                     self.assertEqual(client.post("/api/rtltcp/start", headers=viewer).status_code, 403)
                     self.assertEqual(client.post("/api/rtltcp/stop").status_code, 401)
+
+                    # antenna power: same rules as bind
+                    url = "/api/rtltcp/bias-tee"
+                    self.assertEqual(client.put(url, json={"bias_tee": True}).status_code, 401)
+                    self.assertEqual(client.put(url, headers=viewer, json={"bias_tee": True}).status_code, 403)
+                    self.assertEqual(client.put(url, headers=admin, json={"bias_tee": "true"}).status_code, 422)
+                    res = client.put(url, headers=admin, json={"bias_tee": True})
+                    self.assertEqual(res.status_code, 200, res.text)
+                    self.assertTrue(res.json()["bias_tee"])
+                    initial["plugins"]["rtltcp"]["bias_tee"] = True
+                    self.assertEqual(yaml.safe_load(path.read_text()), initial)
+                    listener._proc = mock.Mock(returncode=None, pid=1)
+                    with mock.patch.object(netinfo, "process_tcp", return_value={"listening": True, "clients": []}):
+                        self.assertEqual(client.put(url, headers=admin, json={"bias_tee": False}).status_code, 409)
+                    listener._proc = None
+                    self.assertTrue(listener.bias_tee)
+
+                    # starting Tailscale: admin only; errors come back as 503 with the reason
+                    url = "/api/rtltcp/tailscale/start"
+                    self.assertEqual(client.post(url, headers=viewer).status_code, 403)
+                    with mock.patch.object(listener.tailscale, "start",
+                                           return_value={"state": "NeedsLogin", "auth_url": "https://x/a"}):
+                        res = client.post(url, headers=admin)
+                    self.assertEqual(res.status_code, 200, res.text)
+                    self.assertEqual(res.json()["tailscale_start"]["auth_url"], "https://x/a")
+                    with mock.patch.object(listener.tailscale, "start",
+                                           side_effect=tailscale.TailscaleError("not allowed")):
+                        res = client.post(url, headers=admin)
+                    self.assertEqual((res.status_code, res.json()["detail"]), (503, "not allowed"))
             finally:
                 routes.reset_routes()
                 dependencies.reset_auth()
