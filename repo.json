@@ -209,7 +209,7 @@
         "routes",
         "hook"
       ],
-      "description": "Experimental rtl_tcp I/Q server: lets SDR software on another computer (SDR++, GQRX, SDR#, GNU Radio) use this device's RTL-SDR, reachable from this device only (default, via SSH tunnel), your Tailscale network, or the local network",
+      "description": "Experimental SDR Server (rtl_tcp I/Q server): lets SDR software on another computer (SDR++, GQRX, SDR#, GNU Radio) use this device's RTL-SDR, reachable from this device only (default, via SSH tunnel), your Tailscale network, or the local network",
       "author": "recidivist (parheliatech)",
       "homepage": "https://osmocom.org/projects/rtl-sdr/wiki",
       "has_setup": false,

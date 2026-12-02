@@ -20,7 +20,7 @@
 // Matches src/audio/sdr_registry.py's owner names.
 const _DONGLE_OWNER_LABELS = {
     radio: 'Radio', p2000: 'P2000', pagers: 'Pagers', pocsag: 'POCSAG', rtl433: 'RTL433', adsb: 'ADS-B', dab: 'DAB+',
-    dab_scan: 'DAB+ scan',
+    dab_scan: 'DAB+ scan', rtltcp: 'SDR Server',
 };
 
 class PagerPanel {
