@@ -5,6 +5,7 @@ from pathlib import Path
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+EXPERIMENTAL = {"p25", "rtltcp"}
 
 
 def build_catalog(root=ROOT):
@@ -25,7 +26,7 @@ def build_catalog(root=ROOT):
             "author": meta.get("author", ""), "homepage": meta.get("homepage", ""),
             # Reticulum uses the core's verified library recipe, not setup.sh.
             "has_setup": bool(manifest.get("deps", {}).get("setup")) or folder.name == "reticulum",
-            "release_status": "experimental" if folder.name == "p25" else "release-candidate",
+            "release_status": "experimental" if folder.name in EXPERIMENTAL else "release-candidate",
         }
         if manifest.get("hook"):
             entry["hook_host"] = manifest["hook"]["host"]

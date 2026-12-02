@@ -197,6 +197,24 @@
       "homepage": "https://github.com/KMX415/meshpoint",
       "has_setup": false,
       "release_status": "release-candidate"
+    },
+    {
+      "id": "rtltcp",
+      "kind": "app",
+      "path": "apps/rtltcp",
+      "version": "0.1.0",
+      "meshpoint_api": 1,
+      "provides": [
+        "listener",
+        "routes",
+        "hook"
+      ],
+      "description": "Experimental rtl_tcp I/Q server: lets SDR software on another computer (SDR++, GQRX, SDR#, GNU Radio) use this device's RTL-SDR, reachable from this device only (default, via SSH tunnel), your Tailscale network, or the local network",
+      "author": "recidivist (parheliatech)",
+      "homepage": "https://osmocom.org/projects/rtl-sdr/wiki",
+      "has_setup": false,
+      "release_status": "experimental",
+      "hook_host": "rtlsdr"
     }
   ],
   "themes": []
