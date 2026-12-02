@@ -22,15 +22,32 @@ DC power on the antenna connector. So the tab lets you choose where it listens:
 The choice is saved as `plugins.rtltcp.bind` (`localhost`, `tailscale` or `all`). It can only change
 while the server is stopped. An invalid configured value falls back to `localhost`.
 
+## Which dongles
+
+Any RTL2832U dongle that the rtl-sdr library drives: generic RTL2838/RTL2832U sticks, NooElec NESDR,
+RTL-SDR Blog V3 and V4, with R820T/R820T2, R828D, E4000, FC0012/FC0013 or FC2580 tuners. The Blog V4
+needs a recent rtl-sdr library (2.x prints "RTL-SDR Blog V4 Detected"). Not other SDR families
+(Airspy, HackRF, SDRplay, PlutoSDR): rtl_tcp cannot drive them. rtl_tcp opens the first dongle
+(device 0); the tab shows which one was found.
+
 ## Antenna power (bias tee)
 
 **Antenna power (bias tee)** on the tab puts DC power (about 4.5 V on RTL-SDR Blog V3/V4 dongles) on
-the antenna connector, for an LNA or an active antenna. It is off by default, asks for confirmation,
+the antenna connector, for an LNA or an active antenna.
+
+It is offered only when the dongle is known to have a software-switchable bias tee: the plugin reads the
+USB strings from sysfs and accepts RTL-SDR Blog models (manufacturer `RTLSDRBlog`, product `Blog V3` /
+`Blog V4`). On other dongles `-T` and `rtl_biast` drive GPIO 0, which may be unconnected or wired to
+something else, so the option is hidden and the plugin never sends either. With several RTL dongles
+plugged in, it is offered only if all of them qualify, because which one rtl_tcp opens is not certain.
+Older Blog V3s that report generic `Realtek` strings can be declared with
+`plugins.rtltcp.bias_tee_capable: true`. If the setting is on and the dongle is swapped for one without
+a switchable bias tee, the setting is ignored (the tab says so) and can still be turned off. It is off by default, asks for confirmation,
 is applied when the server starts (`rtl_tcp -T`), and can only change while the server is stopped.
 It is saved as `plugins.rtltcp.bias_tee`.
 
-A connected client can also switch the bias tee on, whatever this setting says. So every time the
-server stops (Stop, idle stop, or rtl_tcp exiting), the plugin runs `rtl_biast -b 0` before releasing
+A connected client can also switch the bias tee on, whatever this setting says. So, on dongles that
+have one, every time the server stops (Stop, idle stop, or rtl_tcp exiting), the plugin runs `rtl_biast -b 0` before releasing
 the dongle, so the next receiver does not inherit a powered antenna connector. The tab shows if that
 fails or `rtl_biast` is missing (it ships in the same `rtl-sdr` package).
 
@@ -76,6 +93,7 @@ plugins:
     ppm: 0
     frequency_mhz: 100
     bias_tee: false          # antenna power at start; set from the tab
+    bias_tee_capable: false  # true only for a Blog V3 that reports generic Realtek strings
 ```
 
 Network load is 16 bits per sample: about 16 Mbit/s at 1.024 MS/s and 38 Mbit/s at 2.4 MS/s. Over a
