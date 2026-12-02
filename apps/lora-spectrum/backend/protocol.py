@@ -82,6 +82,39 @@ def _slots(region: str, bw_khz: float) -> Optional[tuple]:
     return ((band[0] + bw_khz / 2000.0) * 1e6, width_mhz * 1e6, count)
 
 
+SURVEY_SLOT_KHZ = 250.0
+MIN_SURVEY_SLOTS = 4
+
+
+def survey_slots(region: str) -> Optional[tuple]:
+    """``(first_centre_hz, slot_width_hz, count)`` of the 250 kHz Meshtastic grid a survey tallies per
+    slot, or None when the region has too few slots (EU 868) for a per-slot report to mean much."""
+    grid = _slots(region, SURVEY_SLOT_KHZ)
+    return grid if grid and grid[2] >= MIN_SURVEY_SLOTS else None
+
+
+def plan_groups(region: str) -> list:
+    """Channel-plan groups to tally in a survey: ``[(name, [(centre_hz, bandwidth_hz), ...]), ...]``.
+
+    The same groups as the US915 survey kit: the LoRaWAN US915 uplink sub-bands, 500 kHz uplink and
+    downlink/beacon channels, Meshtastic's LongFast default slot and the published MeshCore presets.
+    Channels outside the swept band are dropped by the accumulator.
+    """
+    out = []
+    if region in _LORAWAN_REGIONS:
+        for sb in range(8):
+            out.append(("LoRaWAN uplink 125 kHz, sub-band %d" % (sb + 1),
+                        [((902.3 + 0.2 * (8 * sb + k)) * 1e6, 125e3) for k in range(8)]))
+        out.append(("LoRaWAN uplink 500 kHz", [((903.0 + 1.6 * n) * 1e6, 500e3) for n in range(8)]))
+        out.append(("LoRaWAN downlink / beacon 500 kHz", [((923.3 + 0.6 * n) * 1e6, 500e3) for n in range(8)]))
+    for name, centre, bw, slot in meshtastic_default_slots(region):
+        if name == "LongFast":
+            out.append(("Meshtastic LongFast default slot (%.3f MHz)" % (centre / 1e6), [(centre, bw * 1e3)]))
+    for freq_mhz, bw, name in _MESHCORE_PRESETS.get(region, ()):
+        out.append(("MeshCore %s preset (%.3f MHz)" % (name, freq_mhz), [(freq_mhz * 1e6, bw * 1e3)]))
+    return out
+
+
 def meshtastic_default_slots(region: str) -> list:
     """Default-channel slots per preset: ``(name, centre_hz, bw_khz, slot_number)`` (1-based)."""
     out = []

@@ -2,9 +2,9 @@
  * LoRa Spectrum plugin -- RTL-SDR page tab.
  *
  * Polls the plugin's /api/lora-spectrum endpoints: a scrolling waterfall of the
- * region's LoRa allocation, a log of detected bursts, and a history of the
- * frequencies where activity was seen. Experimental: detection is energy-based and
- * does not identify protocols yet (every entry reads "unknown").
+ * region's LoRa allocation, a log of detected bursts, and survey reports with a
+ * fixed row per channel slot. Detection is energy-based; protocol labels come from
+ * the channel plan and the concentrator's decodes, with their evidence on hover.
  */
 (function () {
     'use strict';
@@ -37,7 +37,7 @@
             this._band = null;
             this._bandsLoaded = false;
             this._settingsLoaded = false;
-            this._histRows = null;
+            this._slotRows = null;
         }
 
         mount(root) {
@@ -113,14 +113,6 @@
                     <div class="panel">
                         <div class="panel__header">Recent bursts</div>
                         <div class="panel__body"><div data-lsp-events>No activity detected yet.</div></div>
-                    </div>
-                </section>
-                <section class="lsn-section">
-                    <div class="panel">
-                        <div class="panel__header">Frequencies seen</div>
-                        <div class="panel__body"><div data-lsp-history>Nothing recorded yet.</div>
-                            <div class="lsp-note">Hover a protocol for its evidence. "confirmed" means the concentrator
-                                decoded a packet there; "likely" and "guess" come from the channel plan only.</div></div>
                     </div>
                 </section>
             `;
@@ -214,14 +206,13 @@
         async _refreshSlow() {
             try {
                 if (!this._bandsLoaded) await this._loadBands();
-                const [status, events, history, cal, current, saved] = await Promise.all([
-                    this._get('/status'), this._get('/events?limit=25'), this._get('/history'),
+                const [status, events, cal, current, saved] = await Promise.all([
+                    this._get('/status'), this._get('/events?limit=25'),
                     this._get('/calibration'), this._get('/survey/current'), this._get('/surveys')]);
                 this._renderStatus(status);
                 this._renderSurvey(current, saved.surveys);
                 this._renderCalibration(cal);
                 this._renderEvents(events.events);
-                this._renderHistory(history.channels);
             } catch (e) {
                 this._showError(e.message);
             }
@@ -263,6 +254,45 @@
             return m < 120 ? `${m} min` : `${(m / 60).toFixed(1)} h`;
         }
 
+        _slotTable(el, channels) {
+            // Every slot has a row, in slot order, for as long as the panel is open; each poll only rewrites
+            // the cells whose values changed. Occupied slots are bold.
+            if (!this._slotRows || !el.querySelector('tbody')) {
+                el.innerHTML = '<div class="lsp-scroll"><table class="lsp-table"><thead><tr><th>Slot</th><th>MHz</th>'
+                    + '<th>Duty %</th><th>Bursts</th><th>Mean peak dB</th><th>Max dB</th><th>Protocol</th></tr></thead>'
+                    + '<tbody></tbody></table></div>'
+                    + '<div class="lsp-note">All slots of the 250 kHz Meshtastic grid. Hover a protocol for its evidence: '
+                    + '"confirmed" means the concentrator decoded a packet there; "likely" and "guess" come from the '
+                    + 'channel plan only.</div>';
+                this._slotRows = new Map();
+            }
+            const body = el.querySelector('tbody');
+            const set = (cell, text) => { if (cell.textContent !== text) cell.textContent = text; };
+            for (const c of channels) {
+                let row = this._slotRows.get(c.slot);
+                if (!row) {
+                    row = {tr: document.createElement('tr'), cells: []};
+                    for (let i = 0; i < 7; i++) row.cells.push(row.tr.appendChild(document.createElement('td')));
+                    this._slotRows.set(c.slot, row);
+                    body.appendChild(row.tr);
+                }
+                const [slot, mhz, duty, bursts, mean, max, proto] = row.cells;
+                set(slot, String(c.slot));
+                set(mhz, this._mhz(c.freq_hz));
+                set(duty, (c.duty * 100).toFixed(1));
+                set(bursts, String(c.bursts));
+                set(mean, String(c.mean_peak_db));
+                set(max, String(c.max_db));
+                set(proto, c.confidence === 'confirmed' ? c.protocol : `${c.protocol} (${c.confidence})`);
+                const cls = `lsp-proto lsp-proto--${c.confidence}`;
+                if (proto.className !== cls) proto.className = cls;
+                const why = (c.why || []).join('\n');
+                if (proto.title !== why) proto.title = why;
+                const rowCls = c.occupied ? 'lsp-occupied' : '';
+                if (row.tr.className !== rowCls) row.tr.className = rowCls;
+            }
+        }
+
         _channelTable(channels) {
             const flagged = channels.some((c) => 'occupied' in c);    // surveys saved before 0.4.1 have no flag
             const top = channels.filter((c) => (flagged ? c.occupied : c.active_sweeps > 0))
@@ -271,11 +301,21 @@
                 const best = channels.reduce((m, c) => (c.duty > m ? c.duty : m), 0);
                 return `<div>No channel was busier than noise alone would make it (busiest: ${(best * 100).toFixed(1)}% of sweeps).</div>`;
             }
-            return '<table class="lsp-table"><tr><th>MHz</th><th>Duty %</th><th>Bursts</th>'
+            const slotted = top.some((c) => c.slot);
+            return `<table class="lsp-table"><tr>${slotted ? '<th>Slot</th>' : ''}<th>MHz</th><th>Duty %</th><th>Bursts</th>`
                 + '<th>Mean peak dB</th><th>Max dB</th><th>Protocol</th></tr>'
-                + top.map((c) => `<tr><td>${this._mhz(c.freq_hz)}</td><td>${(c.duty * 100).toFixed(1)}</td>`
+                + top.map((c) => `<tr>${slotted ? `<td>${c.slot || ''}</td>` : ''}<td>${this._mhz(c.freq_hz)}</td><td>${(c.duty * 100).toFixed(1)}</td>`
                     + `<td>${c.bursts}</td><td>${c.mean_peak_db}</td><td>${c.max_db}</td>`
                     + `${this._protocolCell(c, c.why)}</tr>`).join('')
+                + '</table>';
+        }
+
+        _groupTable(groups) {
+            if (!groups || !groups.length) return '';
+            return '<div>Channel-plan groups: where energy was, not what sent it.</div>'
+                + '<table class="lsp-table"><tr><th>Group</th><th>Occupancy %</th><th>Busiest channel</th></tr>'
+                + groups.map((g) => `<tr><td>${this._esc(g.name)}</td><td>${g.occupancy_pct.toFixed(1)}</td>`
+                    + `<td>${this._mhz(g.busiest_mhz * 1e6)} (${g.busiest_pct.toFixed(1)}%)</td></tr>`).join('')
                 + '</table>';
         }
 
@@ -292,22 +332,39 @@
 
         _renderSurvey(current, saved) {
             const el = this._q('[data-lsp-survey]');
+            if (!el.querySelector('[data-lsp-sv-head]')) {
+                el.innerHTML = '<div data-lsp-sv-head>No survey run yet.</div><div data-lsp-sv-slots></div>'
+                    + '<div data-lsp-sv-groups></div>';
+                this._slotRows = null;
+            }
+            const run = current.running ? current : current.last;
+            let head = 'No survey run yet.';
             if (current.running) {
                 const total = current.requested_duration_s;
                 const left = total ? `, ${this._duration(Math.max(0, total - current.elapsed_s))} left` : '';
-                el.innerHTML = `<div>Running: ${this._duration(current.elapsed_s)} elapsed${left}, `
-                    + `${current.sweeps} sweeps. ${this._metaLine(current.meta)}</div>`
-                    + this._channelTable(current.channels)
-                    + '<div>Occupied channels so far, by share of sweeps with energy over the noise floor.</div>';
+                head = `Running: ${this._duration(current.elapsed_s)} elapsed${left}, `
+                    + `${current.sweeps} sweeps. ${this._metaLine(current.meta)}`;
             } else if (current.last) {
                 const r = current.last;
-                el.innerHTML = `<div>Last survey: ${this._esc(r.id)} (${this._esc(r.stopped_reason)}), `
+                head = `Last survey: ${this._esc(r.id)} (${this._esc(r.stopped_reason)}), `
                     + `${this._duration(r.duration_s)}, ${r.sweeps} sweeps, ${r.occupied_buckets} occupied channels`
                     + `${r.occupied_cutoff ? ` (duty at least ${(r.occupied_cutoff * 100).toFixed(1)}%)` : ''}. `
-                    + `${this._metaLine(r.meta)}</div>` + this._channelTable(r.channels);
-            } else {
-                el.textContent = 'No survey run yet.';
+                    + this._metaLine(r.meta);
             }
+            const headEl = el.querySelector('[data-lsp-sv-head]');
+            if (headEl.innerHTML !== head) headEl.innerHTML = head;
+            const channels = run ? run.channels : [];
+            const slots = el.querySelector('[data-lsp-sv-slots]');
+            if (channels.some((c) => c.slot)) {
+                this._slotTable(slots, channels);
+            } else {
+                this._slotRows = null;
+                const html = run ? this._channelTable(channels) : '';
+                if (slots.innerHTML !== html) slots.innerHTML = html;
+            }
+            const groups = el.querySelector('[data-lsp-sv-groups]');
+            const ghtml = run ? this._groupTable(run.groups) : '';
+            if (groups.innerHTML !== ghtml) groups.innerHTML = ghtml;
             const list = this._q('[data-lsp-surveys]');
             list.innerHTML = saved.length
                 ? '<table class="lsp-table"><tr><th>Started</th><th>Label</th><th>Length</th><th>Sweeps</th>'
@@ -364,54 +421,6 @@
                     + `<td>${this._mhz(e.freq_hz)}</td><td>${Math.round(e.width_hz / 1000)}</td>`
                     + `<td>${e.peak_db}</td><td>${e.snr_db}</td></tr>`).join('')
                 + '</table>';
-        }
-
-        _renderHistory(channels) {
-            // Rows are ordered by frequency and keyed by region and bucket, so a row keeps its place and only
-            // the cells whose values changed are touched as new bursts arrive.
-            const el = this._q('[data-lsp-history]');
-            if (!channels.length) {
-                el.textContent = 'Nothing recorded yet.';
-                this._histRows = null;
-                return;
-            }
-            if (!this._histRows || !el.querySelector('tbody')) {
-                el.innerHTML = '<div class="lsp-scroll"><table class="lsp-table"><thead><tr><th>MHz</th><th>Region</th>'
-                    + '<th>Bursts</th><th>Last seen</th><th>Protocol</th></tr></thead><tbody></tbody></table></div>';
-                this._histRows = new Map();
-            }
-            const body = el.querySelector('tbody');
-            const sorted = [...channels].sort(
-                (a, b) => a.freq_hz - b.freq_hz || (a.region < b.region ? -1 : a.region > b.region ? 1 : 0));
-            const seen = new Set();
-            let previous = null;
-            for (const c of sorted) {
-                const key = `${c.region}:${c.freq_hz}`;
-                seen.add(key);
-                let row = this._histRows.get(key);
-                if (!row) {
-                    row = {tr: document.createElement('tr'), cells: []};
-                    for (let i = 0; i < 5; i++) row.cells.push(row.tr.appendChild(document.createElement('td')));
-                    this._histRows.set(key, row);
-                }
-                const [mhz, region, bursts, last, proto] = row.cells;
-                const set = (cell, text) => { if (cell.textContent !== text) cell.textContent = text; };
-                set(mhz, this._mhz(c.mean_freq_hz || c.freq_hz));
-                set(region, c.region);
-                set(bursts, String(c.count));
-                set(last, new Date(c.last_seen * 1000).toLocaleString());
-                set(proto, c.confidence === 'confirmed' ? c.protocol : `${c.protocol} (${c.confidence})`);
-                const cls = `lsp-proto lsp-proto--${c.confidence}`;
-                if (proto.className !== cls) proto.className = cls;
-                const why = (c.evidence || []).join('\n');
-                if (proto.title !== why) proto.title = why;
-                const wanted = previous ? previous.nextSibling : body.firstChild;
-                if (row.tr !== wanted) body.insertBefore(row.tr, wanted);
-                previous = row.tr;
-            }
-            for (const [key, row] of this._histRows) {
-                if (!seen.has(key)) { row.tr.remove(); this._histRows.delete(key); }
-            }
         }
 
         async _refreshFast() {
