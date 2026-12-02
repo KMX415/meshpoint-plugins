@@ -96,6 +96,12 @@
                 </section>
                 <section class="lsn-section">
                     <div class="panel">
+                        <div class="panel__header">Spectrum <span class="pager-count">(what the server is receiving)</span></div>
+                        <div class="panel__body lsn-panel-body" data-rt-waterfall></div>
+                    </div>
+                </section>
+                <section class="lsn-section">
+                    <div class="panel">
                         <div class="panel__header">How to connect</div>
                         <div class="panel__body lsn-panel-body" data-rt-howto></div>
                     </div>
@@ -129,11 +135,42 @@
         show() {
             this._refresh();
             this._timer = setInterval(() => this._refresh(), 2000);
+            this._iqTimer = setInterval(() => this._pollIq(), 250);
         }
 
         hide() {
             clearInterval(this._timer);
-            this._timer = null;
+            clearInterval(this._iqTimer);
+            this._timer = this._iqTimer = null;
+        }
+
+        _waterfallView() {
+            if (!this._waterfall && window.RtlTcpWaterfall) {
+                this._waterfall = new window.RtlTcpWaterfall(this._root.querySelector('[data-rt-waterfall]'));
+                this._waterfall.clear('Start the server to see the spectrum.');
+            }
+            return this._waterfall;
+        }
+
+        async _pollIq() {
+            const wf = this._waterfallView();
+            if (!wf || this._iqBusy || !(this._status && this._status.running)) return;
+            this._iqBusy = true;
+            try {
+                const res = await fetch(`${API}/iq?since=${this._iqSeq || 0}`);
+                if (!res.ok) return;
+                const body = await res.json();
+                if (!body.running) return;
+                const rows = body.rows || [];
+                if (rows.length) {
+                    // After a restart the sequence starts again; never skip the new rows.
+                    if (rows[rows.length - 1].seq < (this._iqSeq || 0)) this._iqSeq = 0;
+                    wf.feed(rows);
+                    this._iqSeq = rows[rows.length - 1].seq;
+                }
+            } catch (_e) { /* next poll retries */ } finally {
+                this._iqBusy = false;
+            }
         }
 
         async _refresh() {
@@ -268,7 +305,16 @@
         }
 
         _render(status, error) {
+            const wasRunning = !!(this._status && this._status.running);
             this._status = status;
+            const wf = this._waterfallView();
+            if (wf && wasRunning && !status.running) {
+                wf.clear('Server stopped.');
+                this._iqSeq = 0;
+            } else if (wf && !wasRunning && status.running) {
+                wf.clear('Waiting for data...');
+                this._iqSeq = 0;
+            }
             const busyOwner = status.dongle_owner && status.dongle_owner !== 'rtltcp' ? status.dongle_owner : null;
             const dot = this._root.querySelector('[data-rt-dot]');
             dot.classList.toggle('pager-status__dot--on', !!status.running);
@@ -278,6 +324,7 @@
             if (error) text = `error -- ${error}`;
             else if (status.running) {
                 text = `serving on ${status.address}:${status.port} -- ${BIND_LABELS[status.bind] || status.bind}`;
+                if (status.tuned_hz) text += ` -- tuned ${(status.tuned_hz / 1e6).toFixed(4)} MHz`;
                 if (status.bias_tee_active) text += ' -- antenna power ON';
             }
             else if (busyOwner) text = `busy -- the dongle is in use by ${OWNER_LABELS[busyOwner] || busyOwner}`;

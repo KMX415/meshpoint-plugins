@@ -1,4 +1,4 @@
-"""rtl_tcp endpoints: status / start / stop / keep-running / bind / bias-tee / tailscale/start.
+"""rtl_tcp endpoints: status / iq / start / stop / keep-running / bind / bias-tee / tailscale/start.
 
 Changing who can connect (``PUT /bind``) or antenna power (``PUT /bias-tee``) is admin-only, audited,
 saved to local.yaml (``plugins.rtltcp.bind`` / ``.bias_tee``), and refused while the server runs.
@@ -45,6 +45,14 @@ def _require_listener() -> RtlTcpListener:
 @router.get("/status")
 async def status():
     return _require_listener().poll()
+
+
+@router.get("/iq")
+async def iq(since: int = 0):
+    """Waterfall data: recent I/Q snapshots (base64, unsigned 8-bit interleaved) with the tuning each was
+    taken at. The FFT runs in the browser. Asking keeps sampling on; it stops a few seconds after the tab
+    stops asking."""
+    return _require_listener().iq(since)
 
 
 @router.post("/start")

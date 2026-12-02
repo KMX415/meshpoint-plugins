@@ -17,9 +17,10 @@ because a client can also switch it on, every stop runs ``rtl_biast -b 0`` (whil
 claimed) so the next receiver gets an unpowered antenna connector. On other dongles -T and rtl_biast
 would drive a GPIO that may be wired to something else, so the plugin never uses them there.
 
-rtl_tcp's status lines go to stdout, which is block-buffered on a pipe, so they arrive late or never.
-Listening state and connected clients are read from /proc/net/tcp instead (sockets owned by the
-rtl_tcp process). rtl_tcp 2.0 catches SIGTERM without exiting, so stopping escalates to SIGKILL.
+rtl_tcp itself listens only on a private 127.0.0.1 port; relay.py is its one client and serves the
+outside world on the chosen address, so the plugin sees the stream (waterfall) and every tuning command
+(frequency labels). rtl_tcp's status lines go to stdout, which is block-buffered on a pipe, so readiness
+is read from /proc/net/tcp. rtl_tcp 2.0 catches SIGTERM without exiting, so stopping escalates to SIGKILL.
 
 Only one receiver may hold the dongle at a time (src/audio/sdr_registry.py).
 """
@@ -33,12 +34,14 @@ import os
 import re
 import shutil
 import signal
+import socket
 import time
 from typing import Optional
 
 from src.audio import sdr_registry
 
 from . import dongle, netinfo
+from .relay import IqRelay
 from .tailscale import TailscaleClient
 
 logger = logging.getLogger(__name__)
@@ -86,8 +89,8 @@ class RtlTcpListener:
         self._last_client_at = 0.0
         self._bound_address: Optional[str] = None
         self._started_at: Optional[float] = None
-        self._clients: dict = {}          # "ip:port" -> first seen (epoch s)
-        self._listening = False
+        self._relay: Optional[IqRelay] = None
+        self._internal_port = 0
         self._bias_note = ""              # outcome of the last switch-off at stop
         self._session_bias = False        # this run's dongle has a switchable bias tee
         self.tailscale = TailscaleClient()
@@ -205,21 +208,21 @@ class RtlTcpListener:
             self._last_poll_at = time.monotonic()
             self._idle_task = asyncio.get_running_loop().create_task(self._idle_watchdog())
 
-    def _refresh_clients(self) -> None:
-        if not self.running:
-            self._clients, self._listening = {}, False
-            return
-        seen = netinfo.process_tcp(self._proc.pid, self.port)
-        self._listening = seen["listening"]
-        now = time.time()
-        current = {"%s:%d" % c: self._clients.get("%s:%d" % c, now) for c in seen["clients"]}
-        for key in current.keys() - self._clients.keys():
-            logger.info("rtltcp: client connected from %s", key)
-        for key in self._clients.keys() - current.keys():
-            logger.info("rtltcp: client disconnected (%s)", key)
-        self._clients = current
-        if current:
+    def _client(self) -> Optional[dict]:
+        client = self._relay.client if self._relay is not None and self.running else None
+        if client:
             self._last_client_at = time.monotonic()
+        return client
+
+    def iq(self, since: int = 0) -> dict:
+        """Waterfall data: I/Q snapshots newer than *since*, each with the tuning it was taken at."""
+        relay = self._relay if self.running else None
+        return {
+            "running": relay is not None,
+            "center_hz": relay.center_hz if relay else None,
+            "sample_rate": relay.sample_rate if relay else None,
+            "rows": relay.snapshots_since(since) if relay else [],
+        }
 
     def poll(self) -> dict:
         """Called by the status endpoint; marks activity for the idle watchdog."""
@@ -227,11 +230,12 @@ class RtlTcpListener:
         return self.status()
 
     def status(self) -> dict:
-        self._refresh_clients()
+        client = self._client()
+        relay = self._relay if self.running else None
         tailscale = netinfo.tailscale_ipv4()
         return {
             "running": self.running,
-            "listening": self._listening,
+            "listening": bool(relay and relay.serving),
             "keep_running": self._keep_running,
             "bind": self.bind,
             "bind_modes": list(BIND_MODES),
@@ -247,16 +251,20 @@ class RtlTcpListener:
             "gain_db": self.gain_db,
             "ppm": self.ppm,
             "frequency_mhz": self.frequency_hz / 1e6,
+            "tuned_hz": relay.center_hz if relay else None,
+            "tuned_sample_rate": relay.sample_rate if relay else None,
+            "relay": dict(relay.stats) if relay else None,
             "started_at": self._started_at if self.running else None,
-            "clients": [{"address": k, "since": v} for k, v in sorted(self._clients.items())],
+            "clients": [client] if client else [],
             "last_error": self._last_error,
             "dongle_owner": sdr_registry.current_owner(),
         }
 
     # -- start / stop ---------------------------------------------------------------------
 
-    def command(self, address: str, bias_ok: bool = True) -> list:
-        cmd = ["rtl_tcp", "-a", address, "-p", str(self.port), "-f", str(self.frequency_hz),
+    def command(self, port: int, bias_ok: bool = True) -> list:
+        """rtl_tcp on a private 127.0.0.1 *port*; the relay is its only client."""
+        cmd = ["rtl_tcp", "-a", "127.0.0.1", "-p", str(port), "-f", str(self.frequency_hz),
                "-s", str(self.sample_rate), "-P", str(self.ppm)]
         if self.gain_db is not None:
             cmd += ["-g", "%g" % self.gain_db]
@@ -280,7 +288,8 @@ class RtlTcpListener:
                 logger.warning("rtltcp: %s", self._bias_note)
             sdr_registry.claim(_OWNER)
             try:
-                await self._start_locked_retrying(address)
+                await self._start_locked_retrying()
+                await self._start_relay(address)
             except Exception:
                 await self._stop_locked_no_release()
                 if self._session_bias:
@@ -292,8 +301,44 @@ class RtlTcpListener:
         async with self._lock:
             await self._stop_locked()
 
-    async def _start_locked(self, address: str) -> None:
-        cmd = self.command(address, bias_ok=self._session_bias)
+    @staticmethod
+    def _free_port() -> int:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    async def _start_relay(self, address: str) -> None:
+        relay = IqRelay(self.frequency_hz, self.sample_rate, allow_bias_command=self._session_bias,
+                        on_lost=self._relay_lost)
+        try:
+            await relay.start(self._internal_port, address, self.port)
+        except Exception:
+            await relay.close()
+            raise
+        self._relay = relay
+        self._bound_address = address
+        self._started_at = time.time()
+        self._last_poll_at = self._last_client_at = time.monotonic()
+        if not self._keep_running:
+            self._idle_task = asyncio.get_running_loop().create_task(self._idle_watchdog())
+        logger.info("rtltcp serving on %s:%d (%s), rtl_tcp on 127.0.0.1:%d",
+                    address, self.port, self.bind, self._internal_port)
+
+    def _relay_lost(self, reason: str) -> None:
+        """The relay lost rtl_tcp (it died or closed the connection): stop and release the dongle."""
+        self._last_error = reason
+        logger.warning("rtltcp: %s", reason)
+
+        async def stop_after_loss():
+            async with self._lock:
+                if self._proc is not None:
+                    await self._stop_locked()
+
+        asyncio.get_running_loop().create_task(stop_after_loss())
+
+    async def _start_locked(self) -> None:
+        self._internal_port = self._free_port()
+        cmd = self.command(self._internal_port, bias_ok=self._session_bias)
         logger.info("rtltcp starting: %s", " ".join(cmd))
         self._last_error = ""
         self._proc = await asyncio.create_subprocess_exec(
@@ -310,23 +355,16 @@ class RtlTcpListener:
         while time.monotonic() < deadline:
             if not self.running:
                 return False
-            if netinfo.process_tcp(self._proc.pid, self.port)["listening"]:
+            if netinfo.process_tcp(self._proc.pid, self._internal_port)["listening"]:
                 return True
             await asyncio.sleep(0.2)
         return False
 
-    async def _start_locked_retrying(self, address: str) -> None:
+    async def _start_locked_retrying(self) -> None:
         """Start rtl_tcp and wait until it listens; retry while the previous user may still hold the USB device."""
         for attempt in range(1, _START_RETRIES + 1):
-            await self._start_locked(address)
+            await self._start_locked()
             if await self._wait_listening():
-                self._bound_address = address
-                self._started_at = time.time()
-                self._listening = True
-                self._last_poll_at = self._last_client_at = time.monotonic()
-                if not self._keep_running:
-                    self._idle_task = asyncio.get_running_loop().create_task(self._idle_watchdog())
-                logger.info("rtltcp listening on %s:%d (%s)", address, self.port, self.bind)
                 return
             reason = self._last_error or ("process exited" if not self.running else "not listening")
             logger.warning("rtltcp start attempt %d/%d failed (%s)", attempt, _START_RETRIES, reason)
@@ -334,7 +372,7 @@ class RtlTcpListener:
             self._last_error = reason
             if attempt < _START_RETRIES:
                 await asyncio.sleep(_DEVICE_SETTLE_SECS)
-        raise RuntimeError("rtl_tcp did not start listening on %s:%d: %s" % (address, self.port, self._last_error))
+        raise RuntimeError("rtl_tcp did not start: %s" % self._last_error)
 
     async def _stop_locked(self) -> None:
         had_process = self._proc is not None
@@ -367,8 +405,11 @@ class RtlTcpListener:
             logger.warning("rtltcp: %s", self._bias_note)
 
     async def _stop_locked_no_release(self) -> None:
+        relay, self._relay = self._relay, None
+        if relay is not None:
+            await relay.close()
         proc, self._proc = self._proc, None
-        self._clients, self._listening, self._bound_address, self._started_at = {}, False, None, None
+        self._bound_address, self._started_at = None, None
         current = asyncio.current_task()
         for attr in ("_stderr_task", "_stdout_task", "_exit_task", "_idle_task"):
             task = getattr(self, attr)
@@ -436,7 +477,7 @@ class RtlTcpListener:
         try:
             while True:
                 await asyncio.sleep(_IDLE_CHECK_SECS)
-                self._refresh_clients()
+                self._client()
                 idle = time.monotonic() - max(self._last_poll_at, self._last_client_at)
                 if idle >= _IDLE_STOP_SECS:
                     logger.info("rtltcp idle for %.0f s with no client -- stopping", idle)

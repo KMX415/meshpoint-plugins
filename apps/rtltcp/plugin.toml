@@ -9,7 +9,7 @@ executables = ["rtl_tcp"]
 apt = ["rtl-sdr"]
 
 [frontend]
-scripts = ["frontend/rtltcp_panel.js"]
+scripts = ["frontend/rtltcp_waterfall.js", "frontend/rtltcp_panel.js"]
 
 [hook]
 host = "rtlsdr"

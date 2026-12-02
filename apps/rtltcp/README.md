@@ -77,6 +77,19 @@ sudo tailscale set --operator=meshpoint
 That lets the meshpoint service bring Tailscale up or down and change its settings, so only grant it
 if dashboard administrators should have that control. Without it the button reports the command.
 
+## Spectrum waterfall
+
+The tab shows a waterfall of everything the server is receiving: the full bandwidth set by the sample
+rate (1.024 MHz wide at 1.024 MS/s), labelled in MHz. When your SDR program retunes or changes the
+sample rate, the labels follow and a line marks the change on the waterfall. It works with or without a
+client connected.
+
+How: `rtl_tcp` streams to only one client, so it listens privately on 127.0.0.1 and the plugin is its
+client. The plugin serves your SDR program on the address chosen above, passes its commands through
+(noting frequency and sample-rate changes), and samples the stream for the tab a few times a second,
+only while the tab is open. The FFT runs in your browser, not on the device. The same relay also drops
+a client's bias-tee command on dongles without a switchable bias tee.
+
 ## Using it
 
 Press **Start server**. The tab shows the address to use and the connected client (one at a time).
