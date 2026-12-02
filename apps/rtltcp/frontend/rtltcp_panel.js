@@ -1,5 +1,5 @@
 /*
- * rtl_tcp plugin -- "rtl_tcp" tab on the RTL-SDR page.
+ * rtltcp plugin -- "SDR Server" tab on the RTL-SDR page.
  *
  * Start/Stop an rtl_tcp I/Q server and choose who can connect to it:
  *   localhost  -- this device only; reach it through an SSH tunnel (default)
@@ -56,7 +56,7 @@
             root.innerHTML = `
                 <section class="lsn-section">
                     <div class="panel">
-                        <div class="panel__header">rtl_tcp I/Q server</div>
+                        <div class="panel__header">SDR Server <span class="pager-count">(rtl_tcp I/Q)</span></div>
                         <div class="panel__body pager-controls">
                             <div class="pager-status">
                                 <span class="pager-status__dot" data-rt-dot></span>
@@ -190,7 +190,7 @@
             const value = select.value;
             if (value === 'all' && !window.confirm(
                 'Anyone who can reach this device on the network will be able to listen through the RTL-SDR, ' +
-                'retune it, and switch on antenna power (bias tee). rtl_tcp has no password and no encryption.\n\n' +
+                'retune it, and switch on antenna power (bias tee). The SDR Server has no password and no encryption.\n\n' +
                 'Allow connections from the whole local network?')) {
                 select.value = previous;
                 return;
@@ -326,7 +326,7 @@
             if (status.bind === 'all') {
                 warning.style.display = '';
                 warning.textContent = 'Open to the local network: anyone who can reach this device can listen and retune' +
-                    (capable ? ', and switch on antenna power' : '') + '. rtl_tcp has no password and no encryption.';
+                    (capable ? ', and switch on antenna power' : '') + '. The SDR Server has no password and no encryption.';
             } else {
                 warning.style.display = 'none';
             }
@@ -385,8 +385,8 @@
     }
 
     if (typeof window.registerPageHook !== 'function') {
-        console.warn('rtl_tcp plugin: page hook registry missing');
+        console.warn('SDR Server plugin: page hook registry missing');
         return;
     }
-    window.registerPageHook({ host: 'rtlsdr', label: 'rtl_tcp', make: () => new RtlTcpPanel() });
+    window.registerPageHook({ host: 'rtlsdr', label: 'SDR Server', make: () => new RtlTcpPanel() });
 })();
