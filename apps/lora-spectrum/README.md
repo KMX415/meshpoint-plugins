@@ -59,9 +59,11 @@ before this change keep their 100 kHz buckets.
 
 "Over the threshold" is measured against each bin's own floor, its median over the surrounding hour
 of the survey, so a steady carrier or a slow drift in the floor does not count as activity (and a
-transmitter that is on for the whole hour is absorbed into the floor too). A block is scored when its
-hour ends; the live view scores the open block as it grows, and a final block under 10 sweeps reuses
-the previous floor.
+transmitter that is on for the whole hour is absorbed into the floor too). A block is scored exactly,
+in a background thread, when its hour ends; a final block under 10 sweeps reuses the previous floor. The
+live view is an approximation: each sweep is scored once as it arrives, against the last finished hour's
+floor (during the first hour, a floor estimated from its first 10 to 80 sweeps). The saved report holds
+only the exact scores.
 
 The report also has `groups`, the channel plans from the US915 survey kit: LoRaWAN US915 uplink
 sub-bands 1-8 (125 kHz), the 500 kHz uplink and downlink/beacon channels, Meshtastic's LongFast
