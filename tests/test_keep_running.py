@@ -14,7 +14,7 @@ from src.api.auth import dependencies
 from src.api.auth.jwt_session import JwtSessionService
 from src.api.audit.dependencies import get_audit_writer
 
-NAMES = ('adsb', 'acars', 'dab', 'p2000', 'pagers', 'pocsag', 'rtl433')
+NAMES = ('adsb', 'acars', 'dab', 'p2000', 'pagers', 'pocsag', 'rtl433', 'rtltcp')
 
 
 def listener_for(name):

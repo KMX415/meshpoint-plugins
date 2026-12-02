@@ -6,7 +6,7 @@ from unittest import mock
 
 from src.audio import sdr_registry
 
-NAMES = ('adsb', 'acars', 'dab', 'p2000', 'pagers', 'pocsag', 'rtl433', 'radio')
+NAMES = ('adsb', 'acars', 'dab', 'p2000', 'pagers', 'pocsag', 'rtl433', 'radio', 'rtltcp')
 
 
 class IdleShutdownTests(unittest.IsolatedAsyncioTestCase):

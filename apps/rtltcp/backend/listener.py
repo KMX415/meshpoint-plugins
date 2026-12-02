@@ -1,0 +1,380 @@
+"""rtl_tcp I/Q server: lets SDR software on another computer use this device's RTL-SDR.
+
+rtl_tcp opens the dongle, listens on one TCP port and streams raw 8-bit I/Q to one client at a time.
+The client controls frequency, sample rate, gain, ppm and (in rtl-sdr 2.x) the bias tee. rtl_tcp has
+no authentication and no encryption, so *where it listens* decides who can use it:
+
+``localhost``  127.0.0.1 only (default). Reach it through an SSH tunnel.
+``tailscale``  this device's Tailscale address: only devices on your tailnet, encrypted by Tailscale.
+``all``        0.0.0.0: anyone who can reach this device on the network.
+
+The choice can only change while the server is stopped. A bad configured value falls back to
+``localhost``: it never widens access by mistake.
+
+rtl_tcp's status lines go to stdout, which is block-buffered on a pipe, so they arrive late or never.
+Listening state and connected clients are read from /proc/net/tcp instead (sockets owned by the
+rtl_tcp process). rtl_tcp 2.0 catches SIGTERM without exiting, so stopping escalates to SIGKILL.
+
+Only one receiver may hold the dongle at a time (src/audio/sdr_registry.py).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import os
+import re
+import shutil
+import signal
+import time
+from typing import Optional
+
+from src.audio import sdr_registry
+
+from . import netinfo
+
+logger = logging.getLogger(__name__)
+
+BIND_MODES = ("localhost", "tailscale", "all")
+DEFAULT_BIND = "localhost"
+DEFAULT_PORT = 1234
+DEFAULT_SAMPLE_RATE = 1_024_000
+DEFAULT_FREQUENCY_HZ = 100_000_000
+_IDLE_STOP_SECS = 600  # mirrors the other receivers
+_IDLE_CHECK_SECS = 30
+_LISTEN_WAIT_SECS = 4.0
+_DEVICE_SETTLE_SECS = 0.4
+_START_RETRIES = 3
+_TERM_GRACE_SECS = 1.5
+_OWNER = "rtltcp"
+
+_ERROR_RE = re.compile(r"failed|error|cannot|could not|invalid|no supported|usb_|in use", re.IGNORECASE)
+
+
+class RtlTcpListener:
+    """Owns one rtl_tcp process."""
+
+    def __init__(self, bind: str = DEFAULT_BIND, port: int = DEFAULT_PORT, sample_rate: int = DEFAULT_SAMPLE_RATE,
+                 gain_db: Optional[float] = None, ppm: int = 0, frequency_mhz: Optional[float] = None,
+                 keep_running: bool = False) -> None:
+        self.bind = self.validate_bind(bind)
+        self.port = self.validate_port(port)
+        self.sample_rate = self.validate_sample_rate(sample_rate)
+        self.gain_db = None if gain_db is None else self.validate_gain(gain_db)
+        self.ppm = self.validate_ppm(ppm)
+        self.frequency_hz = DEFAULT_FREQUENCY_HZ if frequency_mhz is None else self.validate_frequency(frequency_mhz)
+        self._keep_running = keep_running
+        self._proc: Optional[asyncio.subprocess.Process] = None
+        self._stderr_task: Optional[asyncio.Task] = None
+        self._stdout_task: Optional[asyncio.Task] = None
+        self._exit_task: Optional[asyncio.Task] = None
+        self._idle_task: Optional[asyncio.Task] = None
+        self._lock = asyncio.Lock()
+        self._last_error = ""
+        self._last_poll_at = 0.0
+        self._last_client_at = 0.0
+        self._bound_address: Optional[str] = None
+        self._started_at: Optional[float] = None
+        self._clients: dict = {}          # "ip:port" -> first seen (epoch s)
+        self._listening = False
+
+    @classmethod
+    def from_config(cls, cfg: dict) -> "RtlTcpListener":
+        """Build from ``plugins.rtltcp``; any invalid value falls back to its default with a warning."""
+        kwargs = {}
+        checks = {"bind": cls.validate_bind, "port": cls.validate_port, "sample_rate": cls.validate_sample_rate,
+                  "gain_db": cls.validate_gain, "ppm": cls.validate_ppm, "frequency_mhz": cls.validate_frequency}
+        for key, check in checks.items():
+            value = cfg.get(key)
+            if value is None:
+                continue
+            try:
+                check(value)
+            except ValueError as exc:
+                logger.warning("rtltcp: ignoring plugins.rtltcp.%s (%s)", key, exc)
+                continue
+            kwargs[key] = value
+        return cls(keep_running=cfg.get("keep_running") is True, **kwargs)
+
+    # -- validation -------------------------------------------------------------------------
+
+    @staticmethod
+    def validate_bind(value) -> str:
+        if value not in BIND_MODES:
+            raise ValueError("Choose who can connect: %s" % ", ".join(BIND_MODES))
+        return value
+
+    @staticmethod
+    def validate_port(value) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or not 1024 <= value <= 65535:
+            raise ValueError("Port must be a whole number from 1024 to 65535")
+        return value
+
+    @staticmethod
+    def validate_sample_rate(value) -> int:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("Sample rate must be a whole number of samples per second")
+        if not (225_001 <= value <= 300_000 or 900_001 <= value <= 3_200_000):
+            raise ValueError("Sample rate must be 225001-300000 or 900001-3200000 S/s (RTL2832 limits)")
+        return value
+
+    @staticmethod
+    def validate_gain(value) -> float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 60:
+            raise ValueError("Gain must be 0-60 dB")
+        return float(value)
+
+    @staticmethod
+    def validate_ppm(value) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or not -200 <= value <= 200:
+            raise ValueError("ppm must be a whole number from -200 to 200")
+        return value
+
+    @staticmethod
+    def validate_frequency(value) -> int:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("Enter a frequency in MHz")
+        number = float(value)
+        if not math.isfinite(number) or not 24 <= number <= 1766:
+            raise ValueError("Frequency must be between 24 and 1766 MHz")
+        return round(number * 1e6)
+
+    # -- state ----------------------------------------------------------------------------
+
+    @property
+    def running(self) -> bool:
+        return self._proc is not None and self._proc.returncode is None
+
+    @staticmethod
+    def resolve_address(bind: str) -> str:
+        """The address rtl_tcp should listen on for *bind*. Raises RuntimeError if Tailscale is not up."""
+        if bind == "localhost":
+            return "127.0.0.1"
+        if bind == "all":
+            return "0.0.0.0"
+        address = netinfo.tailscale_ipv4()
+        if not address:
+            raise RuntimeError("Tailscale is not running on this device (no %s address)" % netinfo.TAILSCALE_INTERFACE)
+        return address
+
+    def set_bind(self, bind: str) -> None:
+        """Change who can connect. Only while stopped, so a running server never changes exposure."""
+        bind = self.validate_bind(bind)
+        if self.running:
+            raise ValueError("Stop the server before changing who can connect")
+        self.bind = bind
+
+    def set_keep_running(self, value: bool) -> None:
+        """Switch keep-running on/off, effective immediately. Call from the event loop."""
+        self._keep_running = bool(value)
+        if not self.running:
+            return
+        if self._keep_running:
+            if self._idle_task is not None:
+                self._idle_task.cancel()
+                self._idle_task = None
+        elif self._idle_task is None:
+            self._last_poll_at = time.monotonic()
+            self._idle_task = asyncio.get_running_loop().create_task(self._idle_watchdog())
+
+    def _refresh_clients(self) -> None:
+        if not self.running:
+            self._clients, self._listening = {}, False
+            return
+        seen = netinfo.process_tcp(self._proc.pid, self.port)
+        self._listening = seen["listening"]
+        now = time.time()
+        current = {"%s:%d" % c: self._clients.get("%s:%d" % c, now) for c in seen["clients"]}
+        for key in current.keys() - self._clients.keys():
+            logger.info("rtltcp: client connected from %s", key)
+        for key in self._clients.keys() - current.keys():
+            logger.info("rtltcp: client disconnected (%s)", key)
+        self._clients = current
+        if current:
+            self._last_client_at = time.monotonic()
+
+    def poll(self) -> dict:
+        """Called by the status endpoint; marks activity for the idle watchdog."""
+        self._last_poll_at = time.monotonic()
+        return self.status()
+
+    def status(self) -> dict:
+        self._refresh_clients()
+        tailscale = netinfo.tailscale_ipv4()
+        return {
+            "running": self.running,
+            "listening": self._listening,
+            "keep_running": self._keep_running,
+            "bind": self.bind,
+            "bind_modes": list(BIND_MODES),
+            "address": self._bound_address if self.running else None,
+            "port": self.port,
+            "tailscale_address": tailscale,
+            "sample_rate": self.sample_rate,
+            "gain_db": self.gain_db,
+            "ppm": self.ppm,
+            "frequency_mhz": self.frequency_hz / 1e6,
+            "started_at": self._started_at if self.running else None,
+            "clients": [{"address": k, "since": v} for k, v in sorted(self._clients.items())],
+            "last_error": self._last_error,
+            "dongle_owner": sdr_registry.current_owner(),
+        }
+
+    # -- start / stop ---------------------------------------------------------------------
+
+    def command(self, address: str) -> list:
+        cmd = ["rtl_tcp", "-a", address, "-p", str(self.port), "-f", str(self.frequency_hz),
+               "-s", str(self.sample_rate), "-P", str(self.ppm)]
+        if self.gain_db is not None:
+            cmd += ["-g", "%g" % self.gain_db]
+        return cmd   # never -T: the plugin does not switch on antenna power
+
+    async def start(self) -> None:
+        """Raises RuntimeError if rtl_tcp is missing, Tailscale is down (tailscale mode), the dongle
+        is held by another receiver, or rtl_tcp does not start listening."""
+        if shutil.which("rtl_tcp") is None:
+            raise RuntimeError("rtl_tcp not found on PATH (install the rtl-sdr package)")
+        async with self._lock:
+            if self.running:
+                return
+            address = self.resolve_address(self.bind)
+            sdr_registry.claim(_OWNER)
+            try:
+                await self._start_locked_retrying(address)
+            except Exception:
+                await self._stop_locked_no_release()
+                sdr_registry.release(_OWNER)
+                raise
+
+    async def stop(self) -> None:
+        async with self._lock:
+            await self._stop_locked()
+
+    async def _start_locked(self, address: str) -> None:
+        cmd = self.command(address)
+        logger.info("rtltcp starting: %s", " ".join(cmd))
+        self._last_error = ""
+        self._proc = await asyncio.create_subprocess_exec(
+            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        loop = asyncio.get_running_loop()
+        self._stderr_task = loop.create_task(self._stderr_loop(self._proc))
+        self._stdout_task = loop.create_task(self._drain(self._proc.stdout))
+        self._exit_task = loop.create_task(self._exit_watch(self._proc))
+
+    async def _wait_listening(self) -> bool:
+        deadline = time.monotonic() + _LISTEN_WAIT_SECS
+        while time.monotonic() < deadline:
+            if not self.running:
+                return False
+            if netinfo.process_tcp(self._proc.pid, self.port)["listening"]:
+                return True
+            await asyncio.sleep(0.2)
+        return False
+
+    async def _start_locked_retrying(self, address: str) -> None:
+        """Start rtl_tcp and wait until it listens; retry while the previous user may still hold the USB device."""
+        for attempt in range(1, _START_RETRIES + 1):
+            await self._start_locked(address)
+            if await self._wait_listening():
+                self._bound_address = address
+                self._started_at = time.time()
+                self._listening = True
+                self._last_poll_at = self._last_client_at = time.monotonic()
+                if not self._keep_running:
+                    self._idle_task = asyncio.get_running_loop().create_task(self._idle_watchdog())
+                logger.info("rtltcp listening on %s:%d (%s)", address, self.port, self.bind)
+                return
+            reason = self._last_error or ("process exited" if not self.running else "not listening")
+            logger.warning("rtltcp start attempt %d/%d failed (%s)", attempt, _START_RETRIES, reason)
+            await self._stop_locked_no_release()
+            self._last_error = reason
+            if attempt < _START_RETRIES:
+                await asyncio.sleep(_DEVICE_SETTLE_SECS)
+        raise RuntimeError("rtl_tcp did not start listening on %s:%d: %s" % (address, self.port, self._last_error))
+
+    async def _stop_locked(self) -> None:
+        await self._stop_locked_no_release()
+        sdr_registry.release(_OWNER)
+
+    async def _stop_locked_no_release(self) -> None:
+        proc, self._proc = self._proc, None
+        self._clients, self._listening, self._bound_address, self._started_at = {}, False, None, None
+        current = asyncio.current_task()
+        for attr in ("_stderr_task", "_stdout_task", "_exit_task", "_idle_task"):
+            task = getattr(self, attr)
+            setattr(self, attr, None)
+            if task is not None and task is not current:
+                task.cancel()
+        if proc is None or proc.returncode is not None:
+            return
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=_TERM_GRACE_SECS)
+        except asyncio.TimeoutError:
+            # rtl_tcp 2.0 reports "Signal caught, exiting!" and then hangs; SIGKILL releases the dongle.
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            await proc.wait()
+        logger.info("rtltcp stopped")
+
+    # -- background tasks ------------------------------------------------------------------
+
+    async def _drain(self, stream) -> None:
+        """Read and discard stdout so a full pipe never blocks rtl_tcp."""
+        try:
+            while await stream.read(65536):
+                pass
+        except asyncio.CancelledError:
+            return
+
+    async def _stderr_loop(self, proc) -> None:
+        try:
+            while True:
+                line = await proc.stderr.readline()
+                if not line:
+                    return
+                text = line.decode(errors="replace").rstrip()
+                if not text:
+                    continue
+                logger.debug("rtl_tcp: %s", text)
+                if _ERROR_RE.search(text):
+                    self._last_error = text
+        except asyncio.CancelledError:
+            return
+
+    async def _exit_watch(self, proc) -> None:
+        """Release the dongle if rtl_tcp dies on its own (unplugged dongle, crash)."""
+        try:
+            await proc.wait()
+        except asyncio.CancelledError:
+            return
+        if self._proc is proc:
+            note = "rtl_tcp exited (code %s)" % proc.returncode
+            self._last_error = "%s -- %s" % (self._last_error, note) if self._last_error else note
+            logger.warning("rtltcp ended: %s", self._last_error)
+            async with self._lock:
+                if self._proc is proc:
+                    await self._stop_locked()
+
+    async def _idle_watchdog(self) -> None:
+        """Stop when no client has been connected and nobody has watched the tab for a while."""
+        try:
+            while True:
+                await asyncio.sleep(_IDLE_CHECK_SECS)
+                self._refresh_clients()
+                idle = time.monotonic() - max(self._last_poll_at, self._last_client_at)
+                if idle >= _IDLE_STOP_SECS:
+                    logger.info("rtltcp idle for %.0f s with no client -- stopping", idle)
+                    async with self._lock:
+                        await self._stop_locked()
+                    return
+        except asyncio.CancelledError:
+            return
