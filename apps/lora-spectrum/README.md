@@ -1,6 +1,6 @@
 # lora-spectrum
 
-For a step-by-step guide to using the plugin, see [USER_GUIDE.md](USER_GUIDE.md).
+For a step-by-step guide to using the plugin, see [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
 Experimental RTL-SDR plugin that sweeps the LoRa allocation for the unit's configured
 region, draws a waterfall, logs bursts of activity, and keeps a history of the
