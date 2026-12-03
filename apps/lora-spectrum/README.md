@@ -7,8 +7,9 @@ region, draws a waterfall, logs bursts of activity, and keeps a history of the
 frequencies where energy was seen. It hooks a **LoRa Spectrum** tab into the RTL-SDR
 host page.
 
-**Status: experimental.** Tests so far use a simulated `rtl_power`; it has not been
-validated on RF hardware.
+**Status: experimental.** It has been run on a Raspberry Pi 4 Meshpoint with an RTL-SDR Blog V4
+(sweeps, hour-long surveys and calibration against the concentrator), but its detection rates and
+protocol labels have not been checked against a reference receiver.
 
 ## What it does and does not do
 

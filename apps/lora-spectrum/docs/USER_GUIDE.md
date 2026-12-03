@@ -280,7 +280,9 @@ decodes.
    channel.
 3. Watch **Dongle calibration**. After 20 or more matched packets it shows `Dongle reads +N ppm`, with a
    spread. **Referenced** means the estimate is corrected using the concentrator's own measurement of each
-   transmitter's offset, so it is the better figure; **raw** still includes the transmitters' own errors.
+   transmitter's offset, so it is the better figure; **raw** still includes the transmitters' own errors. The
+   referenced figure needs a Meshpoint core that reports each packet's frequency offset
+   (`SignalMetrics.frequency_offset_hz`); with an older core only the raw figure is shown.
 4. When the spread is small (a few ppm) and the value is steady, stop and put that number in `ppm` in
    `local.yaml`, keeping its sign: a dongle that reads +17 ppm high gets `ppm: 17`. Restart Meshpoint.
 5. Calibrate again. The estimate should now be close to 0; what it shows is the error left over.
