@@ -1,6 +1,6 @@
 # SDR Server (rtltcp)
 
-For a step-by-step guide to using the plugin, see [USER_GUIDE.md](USER_GUIDE.md).
+For a step-by-step guide to using the plugin, see [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 
 Experimental Meshpoint receiver plugin. Runs `rtl_tcp`, the I/Q server from the rtl-sdr package, so SDR
 software on another computer (SDR++, GQRX, SDR#, GNU Radio) can use this device's RTL-SDR as if it were
