@@ -8,6 +8,7 @@ required by design).
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Optional
 
@@ -26,6 +27,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/adsb", tags=["adsb"])
 
 _listener: Optional[AdsbListener] = None
+_saved_metric: Optional[bool] = None   # last units written to local.yaml this run
+_start_lock = asyncio.Lock()
 
 
 class StartRequest(BaseModel):
@@ -36,13 +39,16 @@ class StartRequest(BaseModel):
 
 
 def init_routes(listener: AdsbListener) -> None:
-    global _listener
+    global _listener, _saved_metric, _start_lock
     _listener = listener
+    _saved_metric = None   # unknown until the first successful Start saves it
+    _start_lock = asyncio.Lock()
 
 
 def reset_routes() -> None:
-    global _listener
+    global _listener, _saved_metric
     _listener = None
+    _saved_metric = None
 
 
 @router.get("/status")
@@ -59,20 +65,26 @@ async def start(
 ):
     if _listener is None:
         raise HTTPException(503, "Listener not initialised")
-    was_running = _listener.running
-    saved_metric = _listener.status()["metric"]
-    try:
-        await _listener.start(metric=req.metric)
-    except RuntimeError as exc:
-        raise HTTPException(503, str(exc))
-    if not was_running and req.metric != saved_metric:
-        # Remember the choice so the checkbox and the next Start use it again.
-        # A failed save must not fail a start that already succeeded.
+    global _saved_metric
+    # One Start at a time, so what is saved is what the receiver is really running:
+    # a second dashboard's Start waits, finds the first one's process up, and
+    # records that process's units rather than its own request.
+    async with _start_lock:
         try:
-            _persist_setting("metric", req.metric)
-        except Exception:
-            logger.warning("Could not save the ADS-B metric preference", exc_info=True)
-    return _listener.status()
+            await _listener.start(metric=req.metric)
+        except RuntimeError as exc:
+            raise HTTPException(503, str(exc))
+        state = _listener.status()
+        if state["running"] and state["metric"] != _saved_metric:
+            # Remember the units so the checkbox and the next Start use them again.
+            # A failed save must not fail a start that already succeeded, and is
+            # retried by the next Start.
+            try:
+                _persist_setting("metric", state["metric"])
+                _saved_metric = state["metric"]
+            except Exception:
+                logger.warning("Could not save the ADS-B metric preference", exc_info=True)
+    return state
 
 
 @router.post("/stop")
