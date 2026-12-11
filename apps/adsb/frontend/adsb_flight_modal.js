@@ -6,11 +6,12 @@
  * script.js) turned up no registration/type/route/photo lookup at all --
  * it only builds plain outbound links to fr24/flightstats/flightaware for
  * the human to click. This modal fetches the same category of data
- * client-side instead, from two free no-auth-required public APIs also
- * used by other open dump1090-derived web UIs (tar1090 etc):
- *   - hexdb.io  -- registration/type/manufacturer/operator by hex, and
- *     route (origin-destination ICAO) by callsign, plus airport name
- *     lookups to turn those ICAO codes into readable names.
+ * client-side instead, from two free no-auth-required public APIs that
+ * allow cross-origin browser requests:
+ *   - adsbdb.com -- registration/type/manufacturer/operator by hex, and
+ *     the usual route (origin/destination airports) by callsign. (hexdb.io
+ *     was used here before; it sends no Access-Control-Allow-Origin header,
+ *     so browsers blocked every lookup.)
  *   - planespotters.net -- a real photo of the airframe by hex, when one
  *     of their contributors has one.
  * All three are independent and best-effort: a 404 (aircraft/route/photo
@@ -110,14 +111,14 @@ class AdsbFlightModal {
     async _loadAircraft(hex, layer) {
         if (!hex) return this._replaceLayer(layer, [{ key: 'Registration', val: 'no hex' }]);
         try {
-            const res = await fetch(`https://hexdb.io/api/v1/aircraft/${encodeURIComponent(hex.toUpperCase())}`);
-            if (!res.ok) return this._replaceLayer(layer, [{ key: 'Registration', val: 'not found in hexdb.io' }]);
-            const data = await res.json();
+            const res = await fetch(`https://api.adsbdb.com/v0/aircraft/${encodeURIComponent(hex.toUpperCase())}`);
+            if (!res.ok) return this._replaceLayer(layer, [{ key: 'Registration', val: 'not found in adsbdb.com' }]);
+            const data = ((await res.json()).response || {}).aircraft || {};
             this._replaceLayer(layer, [
-                { key: 'Registration', val: data.Registration || 'n/a' },
-                { key: 'Type', val: data.Type || data.ICAOTypeCode || 'n/a' },
-                { key: 'Manufacturer', val: data.Manufacturer || 'n/a' },
-                { key: 'Operator', val: data.RegisteredOwners || 'n/a' },
+                { key: 'Registration', val: data.registration || 'n/a' },
+                { key: 'Type', val: data.type || data.icao_type || 'n/a' },
+                { key: 'Manufacturer', val: data.manufacturer || 'n/a' },
+                { key: 'Operator', val: data.registered_owner || 'n/a' },
             ]);
         } catch (_e) {
             this._replaceLayer(layer, [{ key: 'Registration', val: 'lookup failed' }]);
@@ -128,32 +129,21 @@ class AdsbFlightModal {
         const callsign = (flight || '').trim();
         if (!callsign) return this._replaceLayer(layer, [{ key: 'Route', val: 'no callsign' }]);
         try {
-            const res = await fetch(`https://hexdb.io/api/v1/route/icao/${encodeURIComponent(callsign)}`);
-            if (!res.ok) return this._replaceLayer(layer, [{ key: 'Route', val: 'not found in hexdb.io' }]);
-            const data = await res.json();
-            const [origin, destination] = (data.route || '').split('-');
-            const [originName, destName] = await Promise.all([
-                this._airportName(origin),
-                this._airportName(destination),
-            ]);
-            this._replaceLayer(layer, [
-                { key: 'Origin', val: originName ? `${origin} : ${originName}` : (origin || 'n/a') },
-                { key: 'Destination', val: destName ? `${destination} : ${destName}` : (destination || 'n/a') },
-            ]);
+            const res = await fetch(`https://api.adsbdb.com/v0/callsign/${encodeURIComponent(callsign)}`);
+            if (!res.ok) return this._replaceLayer(layer, [{ key: 'Route', val: 'not found in adsbdb.com' }]);
+            const route = ((await res.json()).response || {}).flightroute || {};
+            const airport = (a) => (a && a.icao_code ? `${a.icao_code} : ${a.name || a.municipality || ''}` : 'n/a');
+            const rows = [
+                { key: 'Origin', val: airport(route.origin) },
+                { key: 'Destination', val: airport(route.destination) },
+            ];
+            if (route.airline && route.airline.name) rows.unshift({ key: 'Airline', val: route.airline.name });
+            // A callsign is reused across days and legs, so this is the
+            // usual route for the callsign, not a confirmed one for this flight.
+            rows.push({ key: 'Note', val: 'usual route for this callsign; may not match this flight' });
+            this._replaceLayer(layer, rows);
         } catch (_e) {
             this._replaceLayer(layer, [{ key: 'Route', val: 'lookup failed' }]);
-        }
-    }
-
-    async _airportName(icao) {
-        if (!icao) return null;
-        try {
-            const res = await fetch(`https://hexdb.io/api/v1/airport/icao/${encodeURIComponent(icao)}`);
-            if (!res.ok) return null;
-            const data = await res.json();
-            return data.airport || null;
-        } catch (_e) {
-            return null;
         }
     }
 

@@ -38,3 +38,48 @@ and restored the next time the page loads and on the next Meshpoint start. It
 is saved only by a Start that changes it, because dump1090's units are fixed
 for the life of the process; the box stays locked while receiving. The default
 is metric, as before.
+
+## 3D map
+
+**3D map** (next to **Map**) opens a full-window three.js view: aircraft as
+hologram models chosen by ICAO type class, altitude-colored flight-path
+trails, a sortable aircraft list, and a detail panel. Click a row or an
+aircraft to select it; **Follow** keeps the camera on it. Units follow the
+listener's Metric setting. The settings button at the bottom right holds the
+layer toggles, altitude exaggeration, a Smooth setting (edge smoothing, with
+optional supersampling for a stronger GPU), and Glow, Tilt and Bright sliders that act on
+the 3D scene only. Its theme button (or `C`) cycles four
+color schemes -- Night City, Ember, Ghost and Mono -- and the choice is remembered
+in the browser. The view centres on the device's configured
+latitude/longitude, or on the first aircraft heard when none is set. Trails
+cover only what was received while the map was open.
+
+Like the 2D map, it runs entirely in the browser and needs that browser to
+have internet access; the Meshpoint itself makes no extra requests:
+
+- three.js 0.187 from `cdn.jsdelivr.net`, fetched when the map is first opened
+- terrain elevation tiles from `s3.amazonaws.com/elevation-tiles-prod` (Mapzen Terrarium)
+- roads and water from OpenStreetMap vector tiles at `tiles.openfreemap.org`
+  (decoded with `@mapbox/vector-tile` and `pbf` from `cdn.jsdelivr.net`), so
+  streets stay sharp at any zoom
+- registration and type by ICAO hex from `api.adsbdb.com`; results are cached in the
+  browser's local storage
+
+The settings panel's **Hide RX** button (or `X`) hides the receiver marker and the
+range rings, which are centered on it, for screenshots and recordings. Press `G`
+for a small performance readout (frame rate, GPU time when the browser allows it,
+draw calls). The map redraws at up to 60 frames a second while the camera moves
+and at about 30 when idle.
+
+Aircraft carry the airline's mark (38 carriers, from Simple Icons, CC0; others
+show their three-letter code) or a
+service emblem: military (callsign, US military address block, or an owner such
+as an air force), police, fire, rescue/air ambulance, and news helicopters. The
+service roles from the owner name rely on the adsbdb lookup, so they appear a
+moment after an aircraft is first seen. Gliders, balloons, airships and drones get
+their own models when the aircraft database names them, and airliners show two,
+three or four engines to match the type. City names and airports are labelled
+from the same vector tiles; the **Places** toggle (or `P`) hides them.
+
+It needs WebGL 2. Tested in desktop Chromium against a live dump1090 feed
+through a stand-in dashboard shell; not yet tested inside a running Meshpoint.
