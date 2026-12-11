@@ -93,11 +93,13 @@ class AdsbListener:
             if self.running:
                 return  # already running, idempotent
             self._restart_failures = 0
-            self._metric = metric
-            sdr_registry.claim(_OWNER)
+            previous, self._metric = self._metric, metric
             try:
+                sdr_registry.claim(_OWNER)
                 await self._start_locked_retrying()
             except Exception:
+                # A start that did not happen must not change the units status() reports.
+                self._metric = previous
                 sdr_registry.release(_OWNER)
                 raise
 

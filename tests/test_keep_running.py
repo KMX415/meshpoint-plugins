@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import httpx
 import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -46,57 +47,126 @@ class ToggleTests(unittest.IsolatedAsyncioTestCase):
 
 
 class AdsbMetricPreferenceTests(unittest.IsolatedAsyncioTestCase):
-    """Start saves the chosen units; a fresh listener comes back with them."""
+    """Start saves the units the receiver actually runs with; a reload gets them back.
 
-    async def _client(self, tmp):
-        routes = importlib.import_module('apps.adsb.backend.routes')
-        listener = listener_for('adsb')
-        routes.init_routes(listener)
+    Only the process boundary is faked: the real listener's start(), the real
+    routes and the real local.yaml writer all run.
+    """
+
+    def setUp(self):
+        from src.audio import sdr_registry
+        self.sdr = sdr_registry
+        self.tmp = tempfile.TemporaryDirectory()
+        self.path = Path(self.tmp.name) / 'local.yaml'
+        self.path.write_text(yaml.safe_dump({'plugins': {'adsb': {'enabled': True}}}), 'utf-8')
+        self.patches = [
+            mock.patch('shutil.which', return_value='/usr/bin/dump1090'),
+            mock.patch('src.config._get_local_yaml_path', return_value=self.path),
+        ]
+        for p in self.patches:
+            p.start()
+        self.routes = importlib.import_module('apps.adsb.backend.routes')
+        self.listener = listener_for('adsb')
+        self.listener._start_locked_retrying = self._fake_process
+        self.routes.init_routes(self.listener)   # also gives each test its own lock
         app = FastAPI()
-        app.include_router(routes.router)
+        app.include_router(self.routes.router)
         jwt = JwtSessionService(secret='test-secret-' * 8, expiry_minutes=10, session_version=1)
         dependencies.init_auth(jwt)
-        path = Path(tmp) / 'local.yaml'
-        path.write_text(yaml.safe_dump({'plugins': {'adsb': {'enabled': True}}}), 'utf-8')
-        headers = {'Authorization': 'Bearer ' + jwt.issue('admin', 'admin')}
-        return routes, listener, app, path, headers
+        self.headers = {'Authorization': 'Bearer ' + jwt.issue('admin', 'admin')}
+        self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test')
+        self.start_delay = 0
 
-    async def test_start_saves_changed_units_and_keeps_other_keys(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            routes, listener, app, path, headers = await self._client(tmp)
-            listener.start = mock.AsyncMock()
-            with mock.patch('src.config._get_local_yaml_path', return_value=path), TestClient(app) as client:
-                res = client.post('/api/adsb/start', headers=headers, json={'metric': False})
-                self.assertEqual(res.status_code, 200, res.text)
-                self.assertEqual(yaml.safe_load(path.read_text())['plugins']['adsb'], {'enabled': True, 'metric': False})
-                # Same units again: nothing to save, nothing rewritten.
-                listener._metric = False
-                with mock.patch.object(routes, '_persist_setting') as save:
-                    client.post('/api/adsb/start', headers=headers, json={'metric': False})
-                    save.assert_not_called()
-            routes.reset_routes()
-            dependencies.reset_auth()
+    async def asyncTearDown(self):
+        await self.client.aclose()
 
-    async def test_failed_save_does_not_fail_start(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            routes, listener, app, path, headers = await self._client(tmp)
-            listener.start = mock.AsyncMock()
-            with mock.patch.object(routes, '_persist_setting', side_effect=PermissionError('denied')), TestClient(app) as client:
-                res = client.post('/api/adsb/start', headers=headers, json={'metric': False})
-                self.assertEqual(res.status_code, 200, res.text)
-            routes.reset_routes()
-            dependencies.reset_auth()
+    def tearDown(self):
+        self.routes.reset_routes()
+        dependencies.reset_auth()
+        self.sdr._owner = None
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
 
-    async def test_start_while_running_does_not_change_the_saved_units(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            routes, listener, app, path, headers = await self._client(tmp)
-            listener.start = mock.AsyncMock()
-            listener._proc = mock.Mock(returncode=None)  # already running
-            with mock.patch.object(routes, '_persist_setting') as save, TestClient(app) as client:
-                client.post('/api/adsb/start', headers=headers, json={'metric': False})
-                save.assert_not_called()
-            routes.reset_routes()
-            dependencies.reset_auth()
+    async def _fake_process(self):
+        """Stands in for spawning dump1090: takes a moment, then 'runs'."""
+        await asyncio.sleep(self.start_delay)
+        self.listener._proc = mock.Mock(returncode=None)
+
+    async def _start(self, metric):
+        return await self.client.post('/api/adsb/start', headers=self.headers, json={'metric': metric})
+
+    def _saved(self):
+        return yaml.safe_load(self.path.read_text())['plugins']['adsb']
+
+    def _after_reload(self):
+        """A fresh listener built the way Meshpoint builds it at start-up from local.yaml."""
+        from apps.adsb.backend import register
+
+        class Reg:
+            config = self._saved()
+            built = None
+
+            def add_router(self, router):
+                pass
+
+            def add_listener(self, name, build, wire=None):
+                self.built = build
+
+        reg = Reg()
+        register(reg)
+        return reg.built()
+
+    async def test_retry_after_a_failed_start_saves_the_units(self):
+        self.sdr._owner = 'pagers'   # the dongle is busy, so the first Start is refused
+        self.assertEqual((await self._start(False)).status_code, 503)
+        self.assertNotIn('metric', self._saved())
+        self.assertTrue(self.listener.status()['metric'])   # the failed try changed nothing
+        self.sdr._owner = None
+        res = await self._start(False)
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertFalse(res.json()['metric'])
+        self.assertIs(self._saved()['metric'], False)
+        self.assertFalse(self._after_reload().status()['metric'])   # a restart keeps imperial
+
+    async def test_overlapping_starts_save_the_units_actually_running(self):
+        for first, second in ((False, True), (True, False)):
+            with self.subTest(first=first, second=second):
+                self.setUp()
+                try:
+                    self.start_delay = 0.05
+                    a, b = await asyncio.gather(self._start(first), self._start(second))
+                    self.assertEqual((a.status_code, b.status_code), (200, 200))
+                    running = self.listener.status()['metric']
+                    self.assertEqual(running, first)   # the request that got there first
+                    self.assertEqual(a.json()['metric'], running)
+                    self.assertEqual(b.json()['metric'], running)   # the loser reports what is running
+                    self.assertIs(self._saved()['metric'], running)
+                    self.assertEqual(self._after_reload().status()['metric'], running)
+                finally:
+                    await self.client.aclose()
+                    self.tearDown()
+
+    async def test_unchanged_units_are_written_once(self):
+        with mock.patch.object(self.routes, '_persist_setting') as save:
+            await self._start(False)
+            await self._start(False)   # already running: nothing new to save
+            self.assertEqual(save.call_count, 1)
+
+    async def test_failed_save_does_not_fail_start_and_is_retried(self):
+        with mock.patch.object(self.routes, '_persist_setting', side_effect=PermissionError('denied')):
+            self.assertEqual((await self._start(False)).status_code, 200)
+        self.assertNotIn('metric', self._saved())
+        await self._start(False)   # the next Start saves it
+        self.assertIs(self._saved()['metric'], False)
+
+    async def test_start_that_does_not_come_up_saves_nothing(self):
+        async def dies():
+            self.listener._proc = mock.Mock(returncode=1)
+        self.listener._start_locked_retrying = dies
+        res = await self._start(False)
+        self.assertFalse(res.json()['running'])
+        self.assertNotIn('metric', self._saved())
 
 
 class RouteTests(unittest.TestCase):
