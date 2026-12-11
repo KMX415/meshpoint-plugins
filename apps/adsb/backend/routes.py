@@ -8,6 +8,7 @@ required by design).
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -19,6 +20,8 @@ from src.api.auth.dependencies import require_admin
 from src.api.auth.jwt_session import SessionClaims
 
 from .listener import AdsbListener
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/adsb", tags=["adsb"])
 
@@ -56,10 +59,19 @@ async def start(
 ):
     if _listener is None:
         raise HTTPException(503, "Listener not initialised")
+    was_running = _listener.running
+    saved_metric = _listener.status()["metric"]
     try:
         await _listener.start(metric=req.metric)
     except RuntimeError as exc:
         raise HTTPException(503, str(exc))
+    if not was_running and req.metric != saved_metric:
+        # Remember the choice so the checkbox and the next Start use it again.
+        # A failed save must not fail a start that already succeeded.
+        try:
+            _persist_setting("metric", req.metric)
+        except Exception:
+            logger.warning("Could not save the ADS-B metric preference", exc_info=True)
     return _listener.status()
 
 
@@ -75,8 +87,8 @@ class KeepRunningRequest(BaseModel):
     keep_running: StrictBool
 
 
-def _persist_keep_running(value: bool) -> None:
-    """Save plugins.adsb.keep_running to local.yaml, merged into whatever that
+def _persist_setting(key: str, value: bool) -> None:
+    """Save plugins.adsb.<key> to local.yaml, merged into whatever that
     section holds on disk right now (save_section_to_yaml only merges one
     level deep, so writing {"adsb": {"keep_running": ...}} alone would
     drop "enabled" and the plugin's other keys)."""
@@ -92,8 +104,12 @@ def _persist_keep_running(value: bool) -> None:
         section = data.get("plugins")
         if isinstance(section, dict) and isinstance(section.get("adsb"), dict):
             current = dict(section["adsb"])
-    current["keep_running"] = bool(value)
+    current[key] = bool(value)
     save_section_to_yaml("plugins", {"adsb": current})
+
+
+def _persist_keep_running(value: bool) -> None:
+    _persist_setting("keep_running", value)
 
 
 @router.put("/keep-running")

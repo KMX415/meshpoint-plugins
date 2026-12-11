@@ -16,4 +16,11 @@ def register(reg) -> None:
     from .routes import init_routes, router
 
     reg.add_router(router)
-    reg.add_listener("adsb", lambda: AdsbListener(keep_running=reg.config.get("keep_running") is True), init_routes)
+    reg.add_listener(
+        "adsb",
+        lambda: AdsbListener(
+            keep_running=reg.config.get("keep_running") is True,
+            metric=reg.config.get("metric") is not False,
+        ),
+        init_routes,
+    )

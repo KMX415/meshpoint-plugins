@@ -148,6 +148,18 @@ class TestAdsbListener(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(st["metric"])
         await lis.stop()
 
+    async def test_saved_metric_preference_is_reported_before_start(self) -> None:
+        self.assertTrue(AdsbListener().status()["metric"])  # default unchanged
+        self.assertFalse(AdsbListener(metric=False).status()["metric"])
+        lis = AdsbListener(metric=False)
+        with mock.patch("asyncio.create_subprocess_exec",
+                        new=mock.AsyncMock(side_effect=lambda *a, **k: _FakeProc(_reader()))) as spawn:
+            with mock.patch.object(adsb_listener, "_START_CHECK_SECS", 0.02):
+                await lis.start(metric=True)
+        self.assertTrue(lis.status()["metric"])  # the requested units win once started
+        self.assertIn("--metric", spawn.call_args.args)
+        await lis.stop()
+
     async def test_stop_clears_aircraft(self) -> None:
         lis = await self._start()
         lis.aircraft = list(_RAW_AIRCRAFT)

@@ -25,7 +25,7 @@
       "id": "adsb",
       "kind": "app",
       "path": "apps/adsb",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "meshpoint_api": 1,
       "provides": [
         "listener",

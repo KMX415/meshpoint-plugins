@@ -31,6 +31,7 @@
             this._statusTimer = null;
             this._aircraft = [];
             this._metric = true;
+            this._metricSynced = false;
         }
 
         mount(root) {
@@ -210,7 +211,10 @@
                 // for the life of the process, so don't let the checkbox
                 // imply toggling it live would do anything.
                 metricCb.disabled = !!status.running || !!busyOwner;
-                if (status.running) metricCb.checked = !!status.metric;
+                // Show the saved preference once, then leave the box to the user until
+                // Start; while running it shows the units dump1090 was started with.
+                if (status.running || !this._metricSynced) metricCb.checked = !!status.metric;
+                this._metricSynced = true;
             }
 
             const keepBox = this._root.querySelector('[data-adsb-keep-running]');

@@ -45,6 +45,60 @@ class ToggleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(listener._proc, proc)
 
 
+class AdsbMetricPreferenceTests(unittest.IsolatedAsyncioTestCase):
+    """Start saves the chosen units; a fresh listener comes back with them."""
+
+    async def _client(self, tmp):
+        routes = importlib.import_module('apps.adsb.backend.routes')
+        listener = listener_for('adsb')
+        routes.init_routes(listener)
+        app = FastAPI()
+        app.include_router(routes.router)
+        jwt = JwtSessionService(secret='test-secret-' * 8, expiry_minutes=10, session_version=1)
+        dependencies.init_auth(jwt)
+        path = Path(tmp) / 'local.yaml'
+        path.write_text(yaml.safe_dump({'plugins': {'adsb': {'enabled': True}}}), 'utf-8')
+        headers = {'Authorization': 'Bearer ' + jwt.issue('admin', 'admin')}
+        return routes, listener, app, path, headers
+
+    async def test_start_saves_changed_units_and_keeps_other_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            routes, listener, app, path, headers = await self._client(tmp)
+            listener.start = mock.AsyncMock()
+            with mock.patch('src.config._get_local_yaml_path', return_value=path), TestClient(app) as client:
+                res = client.post('/api/adsb/start', headers=headers, json={'metric': False})
+                self.assertEqual(res.status_code, 200, res.text)
+                self.assertEqual(yaml.safe_load(path.read_text())['plugins']['adsb'], {'enabled': True, 'metric': False})
+                # Same units again: nothing to save, nothing rewritten.
+                listener._metric = False
+                with mock.patch.object(routes, '_persist_setting') as save:
+                    client.post('/api/adsb/start', headers=headers, json={'metric': False})
+                    save.assert_not_called()
+            routes.reset_routes()
+            dependencies.reset_auth()
+
+    async def test_failed_save_does_not_fail_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            routes, listener, app, path, headers = await self._client(tmp)
+            listener.start = mock.AsyncMock()
+            with mock.patch.object(routes, '_persist_setting', side_effect=PermissionError('denied')), TestClient(app) as client:
+                res = client.post('/api/adsb/start', headers=headers, json={'metric': False})
+                self.assertEqual(res.status_code, 200, res.text)
+            routes.reset_routes()
+            dependencies.reset_auth()
+
+    async def test_start_while_running_does_not_change_the_saved_units(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            routes, listener, app, path, headers = await self._client(tmp)
+            listener.start = mock.AsyncMock()
+            listener._proc = mock.Mock(returncode=None)  # already running
+            with mock.patch.object(routes, '_persist_setting') as save, TestClient(app) as client:
+                client.post('/api/adsb/start', headers=headers, json={'metric': False})
+                save.assert_not_called()
+            routes.reset_routes()
+            dependencies.reset_auth()
+
+
 class RouteTests(unittest.TestCase):
     def test_auth_persistence_validation_and_failed_save(self):
         for name in NAMES:
