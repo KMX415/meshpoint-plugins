@@ -129,23 +129,22 @@ class AdsbMetricPreferenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self._saved()['metric'], False)
         self.assertFalse(self._after_reload().status()['metric'])   # a restart keeps imperial
 
-    async def test_overlapping_starts_save_the_units_actually_running(self):
-        for first, second in ((False, True), (True, False)):
-            with self.subTest(first=first, second=second):
-                self.setUp()
-                try:
-                    self.start_delay = 0.05
-                    a, b = await asyncio.gather(self._start(first), self._start(second))
-                    self.assertEqual((a.status_code, b.status_code), (200, 200))
-                    running = self.listener.status()['metric']
-                    self.assertEqual(running, first)   # the request that got there first
-                    self.assertEqual(a.json()['metric'], running)
-                    self.assertEqual(b.json()['metric'], running)   # the loser reports what is running
-                    self.assertIs(self._saved()['metric'], running)
-                    self.assertEqual(self._after_reload().status()['metric'], running)
-                finally:
-                    await self.client.aclose()
-                    self.tearDown()
+    async def _overlapping_starts(self, first, second):
+        self.start_delay = 0.05
+        a, b = await asyncio.gather(self._start(first), self._start(second))
+        self.assertEqual((a.status_code, b.status_code), (200, 200))
+        running = self.listener.status()['metric']
+        self.assertEqual(running, first)   # the request that got there first
+        self.assertEqual(a.json()['metric'], running)
+        self.assertEqual(b.json()['metric'], running)   # the loser reports what is running
+        self.assertIs(self._saved()['metric'], running)
+        self.assertEqual(self._after_reload().status()['metric'], running)
+
+    async def test_overlapping_starts_imperial_first_saves_imperial(self):
+        await self._overlapping_starts(first=False, second=True)
+
+    async def test_overlapping_starts_metric_first_saves_metric(self):
+        await self._overlapping_starts(first=True, second=False)
 
     async def test_unchanged_units_are_written_once(self):
         with mock.patch.object(self.routes, '_persist_setting') as save:
