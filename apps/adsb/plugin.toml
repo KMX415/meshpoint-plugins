@@ -1,5 +1,5 @@
 name = "adsb"
-version = "1.2.1"
+version = "1.3.0"
 meshpoint_api = 1
 provides = ["listener", "routes", "hook"]
 locked = false
@@ -10,13 +10,13 @@ executables = ["dump1090"]
 
 
 [frontend]
-scripts = ["frontend/adsb_panel.js", "frontend/adsb_map_modal.js", "frontend/adsb_flight_modal.js"]
-styles = ["frontend/adsb_panel.css"]
+scripts = ["frontend/adsb_panel.js", "frontend/adsb_map_modal.js", "frontend/adsb_flight_modal.js", "frontend/adsb_map3d_data.js", "frontend/adsb_map3d_scene.js", "frontend/adsb_map3d_modal.js"]
+styles = ["frontend/adsb_panel.css", "frontend/adsb_map3d.css"]
 
 [hook]
 host = "rtlsdr"
 
 [meta]
-description = "Live ADS-B (1090 MHz) air traffic tracking via dump1090 -- aircraft table plus a live map"
+description = "Live ADS-B (1090 MHz) air traffic tracking via dump1090 -- aircraft table plus live 2D and 3D maps"
 homepage = "https://github.com/MalcolmRobb/dump1090"
 author = "Einstein PD2EMC"

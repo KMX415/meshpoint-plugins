@@ -64,6 +64,13 @@
                                         <line x1="16" y1="6" x2="16" y2="22"/>
                                     </svg>Map
                                 </button>
+                                <button class="terminal-button" type="button" data-adsb-map3d title="Show aircraft on a 3D terrain map" disabled>
+                                    <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align: -2px; margin-right: 4px;">
+                                        <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
+                                        <polyline points="3.27 6.96 12 12.01 20.73 6.96"/>
+                                        <line x1="12" y1="22.08" x2="12" y2="12"/>
+                                    </svg>3D map
+                                </button>
                             </div>
                         </div>
                     </div>
@@ -102,6 +109,7 @@
                 .addEventListener('change', (e) => this._setKeepRunning(e.target));
         this._root.querySelector('[data-adsb-keep-running]').disabled = !!window.meshpointReadOnly;
             this._root.querySelector('[data-adsb-map]').addEventListener('click', () => window.AdsbMapModal.show());
+            this._root.querySelector('[data-adsb-map3d]').addEventListener('click', () => window.AdsbMap3dModal.show());
             this._root.querySelector('[data-adsb-body]').addEventListener('click', (e) => this._onRowClick(e));
         }
 
@@ -224,6 +232,8 @@
             if (countEl) countEl.textContent = status.aircraft_count ? `(${status.aircraft_count})` : '';
             const mapBtn = this._root.querySelector('[data-adsb-map]');
             if (mapBtn) mapBtn.disabled = !status.aircraft_count;
+            const map3dBtn = this._root.querySelector('[data-adsb-map3d]');
+            if (map3dBtn) map3dBtn.disabled = !status.aircraft_count;
 
             const body = this._root.querySelector('[data-adsb-body]');
             if (!body) return;

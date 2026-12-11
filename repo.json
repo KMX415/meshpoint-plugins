@@ -25,14 +25,14 @@
       "id": "adsb",
       "kind": "app",
       "path": "apps/adsb",
-      "version": "1.2.1",
+      "version": "1.3.0",
       "meshpoint_api": 1,
       "provides": [
         "listener",
         "routes",
         "hook"
       ],
-      "description": "Live ADS-B (1090 MHz) air traffic tracking via dump1090 -- aircraft table plus a live map",
+      "description": "Live ADS-B (1090 MHz) air traffic tracking via dump1090 -- aircraft table plus live 2D and 3D maps",
       "author": "Einstein PD2EMC",
       "homepage": "https://github.com/MalcolmRobb/dump1090",
       "has_setup": false,
