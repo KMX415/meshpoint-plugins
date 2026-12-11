@@ -54,7 +54,7 @@ _ERROR_RE = re.compile(
 class AdsbListener:
     """Owns one dump1090 process tracking ADS-B aircraft via its webserver API."""
 
-    def __init__(self, keep_running: bool = False) -> None:
+    def __init__(self, keep_running: bool = False, metric: bool = True) -> None:
         self._keep_running = keep_running
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._stderr_task: Optional[asyncio.Task] = None
@@ -67,7 +67,9 @@ class AdsbListener:
         self._lock = asyncio.Lock()
         self._last_error: str = ""
         self._last_poll_at: float = 0.0
-        self._metric: bool = True
+        # The saved preference (plugins.adsb.metric); start() replaces it with the
+        # units actually requested, and status() reports it either way.
+        self._metric: bool = bool(metric)
         self.aircraft: list[dict] = []
 
     @property

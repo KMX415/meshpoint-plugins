@@ -30,3 +30,11 @@ If dump1090 exits unexpectedly, the listener retries after 5 seconds,
 30 seconds, then 2 minutes between attempts, up to five restart cycles.
 Five minutes of stable reception resets that budget. Stop cancels a pending
 retry. Repeated failures release the dongle and require a manual Start.
+
+## Units
+
+The **Metric units** choice you start with is saved as `plugins.adsb.metric`
+and restored the next time the page loads and on the next Meshpoint start. It
+is saved only by a Start that changes it, because dump1090's units are fixed
+for the life of the process; the box stays locked while receiving. The default
+is metric, as before.
