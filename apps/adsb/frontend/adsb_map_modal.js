@@ -77,18 +77,24 @@ class AdsbMapModal {
         document.addEventListener('keydown', this._onKeyDown);
         modal.querySelector('.pdm-modal__close').focus();
 
+        this._requests = new AbortController();
         this._initMap(modal.querySelector('.adsb-map'));
         this._poll();
         this._pollTimer = setInterval(() => this._poll(), 2000);
     }
 
     close() {
+        if (this._overlay) window.AdsbFlightModal?.close();
+        this._requests?.abort();
         document.removeEventListener('keydown', this._onKeyDown);
         if (this._pollTimer) {
             clearInterval(this._pollTimer);
             this._pollTimer = null;
         }
         if (this._map) {
+            for (const tile of this._overlay.querySelectorAll('img.leaflet-tile')) {
+                tile.removeAttribute('src');
+            }
             this._map.remove();
             this._map = null;
             this._layer = null;
@@ -102,16 +108,19 @@ class AdsbMapModal {
     }
 
     _onKeyDown(e) {
+        if (window.AdsbFlightModal?._overlay) return;
         if (e.key === 'Escape') this.close();
     }
 
     _initMap(el) {
         if (!window.L) return; // leaflet not loaded yet -- nothing to draw into
         this._map = L.map(el, { zoomControl: true, scrollWheelZoom: true });
-        L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-            attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>',
-            maxZoom: 19,
-        }).addTo(this._map);
+        if (window.AdsbMap3d?.net?.preferences?.map) {
+            L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>',
+                maxZoom: 19,
+            }).addTo(this._map);
+        }
         this._layer = L.layerGroup().addTo(this._map);
         this._map.setView([52.37, 4.89], 8); // same default center as topology_tab.js
         // Leaflet measures its container on init; the modal has only just
@@ -121,10 +130,11 @@ class AdsbMapModal {
 
     async _poll() {
         try {
-            const res = await fetch('/api/adsb/status');
+            const { signal } = this._requests;
+            const res = await fetch('/api/adsb/status', { signal });
             if (!res.ok) return;
             const status = await res.json();
-            this._render(status);
+            if (!signal.aborted) this._render(status);
         } catch (_e) { /* transient network hiccup -- next poll retries */ }
     }
 

@@ -19,3 +19,13 @@ Git history. `UPSTREAM_HISTORY.txt` preserves the source repository's plugin com
 messages, authors, commit IDs, and contributor trailers. All in-file third-party
 notices have been retained. The copied root LICENSE governs the inherited code;
 it does not replace any additional notices or external tools' licenses.
+
+## Third-party code bundled in the ADS-B plugin
+
+`apps/adsb/frontend/adsb_map3d_vendor.js` bundles, unmodified, the parts of these
+libraries the 3D map uses. Each library's full license text is at the top of the file,
+and `apps/adsb/vendor/` holds the pinned versions and the build recipe.
+
+- three.js 0.187.0, MIT, copyright three.js authors (https://github.com/mrdoob/three.js)
+- @mapbox/vector-tile 2.0.3, BSD-3-Clause, copyright Mapbox (https://github.com/mapbox/vector-tile-js)
+- pbf 4.0.1, BSD-3-Clause, copyright Mapbox (https://github.com/mapbox/pbf)

@@ -1,0 +1,14 @@
+{
+  "name": "adsb-3d-map-vendor",
+  "private": true,
+  "description": "Build recipe for frontend/adsb_map3d_vendor.js (three.js, vector-tile, pbf). Not part of the plugin at runtime.",
+  "scripts": { "build": "node build.mjs" },
+  "dependencies": {
+    "three": "0.187.0",
+    "@mapbox/vector-tile": "2.0.3",
+    "pbf": "4.0.1"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.5"
+  }
+}
