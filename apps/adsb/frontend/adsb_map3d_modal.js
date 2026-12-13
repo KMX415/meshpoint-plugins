@@ -120,8 +120,8 @@
                 <div class="a3d-gate" data-a3d="gate" hidden>
                     <div class="a3d-gate-card">
                         <h3>OUTSIDE DATA</h3>
-                        <p>The 3D map works on its own: aircraft, trails and range rings over a flat grid. It can also ask outside services for more. Both are off unless you turn them on, and you can change this later in the settings.</p>
-                        <label><input type="checkbox" data-a3d="g-map"><span><b>MAP DATA</b> Terrain, roads, water and place names, from AWS (elevation) and OpenFreeMap. Your browser asks for the tiles around the map, so those services can see roughly where the receiver is.</span></label>
+                        <p>Both choices start off. They apply to the aircraft table and both maps in this browser. Change them later under Outside data.</p>
+                        <label><input type="checkbox" data-a3d="g-map"><span><b>MAP DATA</b> OpenStreetMap tiles in 2D, AWS terrain and OpenFreeMap tiles in 3D. Your browser asks for the tiles around the map, so those services can see roughly where the receiver is.</span></label>
                         <label><input type="checkbox" data-a3d="g-lookups"><span><b>AIRCRAFT LOOKUPS</b> Registration, type, operator, route and photo, from adsbdb.com and planespotters.net. Your browser sends each aircraft's ICAO hex code (and callsign for the route).</span></label>
                         <button type="button" data-a3d="g-go">OPEN MAP</button>
                     </div>
@@ -152,8 +152,8 @@
                     </div>
                     <div class="a3d-set-head">OUTSIDE DATA</div>
                     <div class="a3d-set-toggles">
-                        <button type="button" data-a3d="t-extmap" title="Terrain, roads, water and place names from AWS and OpenFreeMap. Your browser asks for the tiles around the map, so those services can see roughly where the receiver is. Changing this reloads the map.">MAP DATA</button>
-                        <button type="button" data-a3d="t-extlookups" title="Registration, type, operator, route and photo by aircraft, from adsbdb.com and planespotters.net. Your browser sends each aircraft's hex code. Changing this reloads the map.">LOOKUPS</button>
+                        <button type="button" data-a3d="t-extmap" title="OpenStreetMap tiles in 2D, AWS terrain and OpenFreeMap tiles in 3D. Your browser asks for the tiles around the map, so those services can see roughly where the receiver is. Changing this reloads the map.">MAP DATA</button>
+                        <button type="button" data-a3d="t-extlookups" title="Registration, type, operator, route and photo by aircraft, from adsbdb.com and planespotters.net. Applies across ADS-B views. Your browser sends aircraft hex codes and callsigns for routes. Changing this reloads the map.">LOOKUPS</button>
                     </div>
                     <p class="a3d-set-note">Both are off until you turn them on. HIDE RX only hides the marker and rings: map tile requests can still show the receiver's area to the services that serve them.</p>
                     <div class="a3d-set-head">VIEW</div>
@@ -194,7 +194,7 @@
         const { toX, toZ, distanceMiles, bearingDegrees, FT2KM, KT2KMS, D2R, altitudeCSS } = NS.geo;
         const ID = NS.identity;
         const { homeKnown } = opts;
-        const meta = NS.net.createMeta({ fetch: (...args) => window.fetch(...args), storage: browserStorage, allowed: () => opts.lookups });
+        const meta = NS.net.createMeta({ fetch: (...args) => window.fetch(...args), storage: browserStorage, allowed: () => opts.lookups && NS.net.preferences.lookups });
         const q = (name) => root.querySelector(`[data-a3d="${name}"]`);
         const view = q('view');
         const shared = { uTime: { value: 0 }, uExag: { value: 3 }, uStreets: { value: 1 }, palette: {} };
@@ -741,13 +741,12 @@
             q('t-rings').hidden = true; q('t-hiderx').hidden = true;
         }
         // Outside data: the choice is saved, then the map reloads so it starts again with it.
-        const priv = NS.net.privacy(browserStorage);
+        const priv = NS.net.preferences;
         const outside = (name, button) => {
             q(button).classList.toggle('on', priv[name]);
             q(button).addEventListener('click', () => {
                 const on = !priv[name];
                 priv.set(name, on);
-                if (name === 'lookups' && !on) NS.net.forgetIdentities(browserStorage);
                 root.dispatchEvent(new CustomEvent('a3d-reopen'));
             });
         };
@@ -995,6 +994,7 @@
             overlay.addEventListener('a3d-reopen', () => { this.close(); this.show(); });
             document.addEventListener('keydown', this._onKeyDown);
             closeBtn.focus();
+            this._requests = new AbortController();
             this._open(++this._token);
         }
 
@@ -1021,7 +1021,7 @@
                 return;
             }
             if (token !== this._token || !this._overlay) return;
-            const priv = NS.net.privacy(browserStorage);
+            const priv = NS.net.preferences;
             if (!priv.asked) {
                 msg('');
                 if (!(await this._askOutsideData(priv)) || token !== this._token || !this._overlay) return;
@@ -1061,13 +1061,15 @@
 
         async _fetchJson(url) {
             try {
-                const res = await fetch(url, { credentials: 'same-origin' });
+                const res = await fetch(url, { credentials: 'same-origin', signal: this._requests.signal });
                 return res.ok ? await res.json() : null;
             } catch (_e) { return null; }   // transient hiccup -- next poll retries
         }
 
         close() {
+            if (this._overlay) window.AdsbFlightModal?.close();
             this._token++;
+            this._requests?.abort();
             if (this._gateResolve) { this._gateResolve(false); this._gateResolve = null; }
             document.removeEventListener('keydown', this._onKeyDown);
             if (this._timer) { clearTimeout(this._timer); this._timer = null; }

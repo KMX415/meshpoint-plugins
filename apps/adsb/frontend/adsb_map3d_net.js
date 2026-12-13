@@ -1,11 +1,11 @@
 /**
  * ADS-B plugin -- 3D map, outside-service controls.
  *
- * The 3D map can ask two kinds of outside services for data, and both are off until the
+ * The table and both maps share two choices for outside data. Both are off until the
  * user turns them on (the map asks the first time it opens, and the settings panel keeps
  * both switches):
  *
- *   map data  -- terrain elevation, roads, water and place-name tiles. The browser asks
+ *   map data  -- 2D OpenStreetMap tiles, 3D terrain elevation, roads, water and place-name tiles. The browser asks
  *                for the tiles around the map, so those services can see roughly where
  *                the receiver is. Off: a flat grid with aircraft, trails and range rings.
  *   lookups   -- registration, type, operator, route and photo by aircraft. The browser
@@ -21,11 +21,11 @@
 (function (NS) {
     'use strict';
 
-    const KEYS = { map: 'adsb3d.ext.map', lookups: 'adsb3d.ext.lookups', asked: 'adsb3d.ext.asked' };
+    const KEYS = { map: 'adsb.ext.map', lookups: 'adsb.ext.lookups', asked: 'adsb.ext.asked' };
     const META_KEY = 'adsb3d.meta.v2', META_TTL = 7 * 86400e3, META_MISS_TTL = 6 * 3600e3, RETRY_MS = 5 * 60e3;
     const AIRCRAFT_URL = 'https://api.adsbdb.com/v0/aircraft/';
 
-    function privacy(storage) {
+    function privacy(storage, changed = () => {}) {
         const read = (key) => { try { return storage.getItem(key) === 'on'; } catch (_e) { return false; } };
         const write = (key, on) => { try { storage.setItem(key, on ? 'on' : 'off'); } catch (_e) { /* storage blocked: the choice lasts until the page closes */ } };
         const memory = {};
@@ -34,8 +34,8 @@
             get map() { return key('map'); },
             get lookups() { return key('lookups'); },
             // Records the user's answer to the first-open question (and marks it answered).
-            choose({ map, lookups }) { put('map', !!map); put('lookups', !!lookups); put('asked', true); },
-            set(name, on) { put(name, !!on); put('asked', true); },
+            choose({ map, lookups }) { put('map', !!map); put('lookups', !!lookups); put('asked', true); changed(); },
+            set(name, on) { put(name, !!on); put('asked', true); changed(); },
         };
         function key(name) { return name in memory ? memory[name] : read(KEYS[name]); }
         function put(name, on) { memory[name] = on; write(KEYS[name], on); }
@@ -114,5 +114,27 @@
         };
     }
 
-    NS.net = { privacy, createMeta, forgetIdentities, KEYS };
+    // The expanded permissions cover all ADS-B views. Do not inherit a 3D-only opt-in.
+    const storage = {
+        getItem(key) { return window.localStorage.getItem(key); },
+        setItem(key, value) { window.localStorage.setItem(key, value); },
+        removeItem(key) { window.localStorage.removeItem(key); },
+    };
+    function changed() {
+        if (!preferences.lookups) {
+            window.AdsbFlightModal?.close();
+            forgetIdentities(storage);
+        }
+        window.dispatchEvent?.(new Event('adsb-privacy-change'));
+    }
+    let preferences = privacy(storage, changed);
+    window.addEventListener?.('storage', (event) => {
+        if (event.key !== null && !Object.values(KEYS).includes(event.key)) return;
+        preferences = privacy(storage, changed);
+        // A session in another tab may still be using the previous permissions.
+        window.AdsbMap3dModal?.close();
+        window.AdsbMapModal?.close();
+        changed();
+    });
+    NS.net = { privacy, createMeta, forgetIdentities, KEYS, get preferences() { return preferences; } };
 })(window.AdsbMap3d = window.AdsbMap3d || {});

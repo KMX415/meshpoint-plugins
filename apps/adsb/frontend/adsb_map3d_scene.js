@@ -117,11 +117,24 @@
             // Mask for a map with no outside data: all water, so the floor draws as the flat sea grid.
             const FLAT = Object.assign(document.createElement('canvas'), { width: 2, height: 2 });
             { const f = FLAT.getContext('2d'); f.fillStyle = '#0000ff'; f.fillRect(0, 0, 2, 2); }
-            function loadImage(url) {
+            function loadImage(url, signal) {
               return new Promise((resolve, reject) => {
                 const img = new Image();
                 img.crossOrigin = 'anonymous';
-                img.onload = () => resolve(img); img.onerror = reject; img.src = url;
+                const clear = () => {
+                  signal.removeEventListener('abort', cancel);
+                  img.onload = img.onerror = null;
+                };
+                const cancel = () => {
+                  clear();
+                  img.removeAttribute('src');
+                  reject(signal.reason);
+                };
+                if (signal.aborted) return cancel();
+                signal.addEventListener('abort', cancel, { once: true });
+                img.onload = () => { clear(); resolve(img); };
+                img.onerror = (err) => { clear(); reject(err); };
+                img.src = url;
               });
             }
     
@@ -135,8 +148,9 @@
                 this.loaded = 0; this.total = 0; this.onProgress = null; this.onPlaces = null;
                 this.canvas = document.createElement('canvas'); this.canvas.width = this.canvas.height = DEM;
                 this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
+                this.requests = new AbortController();
                 this.vector = this.external
-                  ? fetch(VECTOR_TILEJSON).then((r) => (r.ok ? r.json() : null)).then((j) => (j && j.tiles && j.tiles[0]) || null).catch(() => null)
+                  ? fetch(VECTOR_TILEJSON, { signal: this.requests.signal }).then((r) => (r.ok ? r.json() : null)).then((j) => (j && j.tiles && j.tiles[0]) || null).catch(() => null)
                   : Promise.resolve(null);
                 this.build();
               }
@@ -173,6 +187,7 @@
                   while (next < jobs.length && !this.disposed) {
                     const job = jobs[next++];
                     try { await this.tile(job); } catch { /* leave a gap; other tiles still load */ }
+                    if (this.disposed) return;
                     this.loaded++; this.onProgress?.(this.loaded, this.total);
                   }
                 };
@@ -183,16 +198,16 @@
                 const { z, segments: N } = level;
                 const km = Math.abs(toX(tileLon(x + 1, z)) - toX(tileLon(x, z)));
                 const [dem, map] = this.external
-                  ? await Promise.all([loadImage(`${DEM_TILES}/${z}/${x}/${y}.png`),
+                  ? await Promise.all([loadImage(`${DEM_TILES}/${z}/${x}/${y}.png`, this.requests.signal),
                     this.streets(z, x, y, d, km).catch(() => ({ canvas: BLANK, size: 2, widths: [1, 1] }))])
                   : [null, { canvas: FLAT, size: 2, widths: [1, 1] }];
+                if (this.disposed) return;
                 const h = new Float32Array(DEM * DEM);
                 if (dem) {
                   this.ctx.drawImage(dem, 0, 0, DEM, DEM);
                   const px = this.ctx.getImageData(0, 0, DEM, DEM).data;
                   for (let k = 0; k < h.length; k++) h[k] = px[k * 4] * 256 + px[k * 4 + 1] + px[k * 4 + 2] / 256 - 32768;
                 }
-                if (this.disposed) return;
                 this.heights[i].set(`${x}/${y}`, h);
     
                 const count = (N + 1) * (N + 1);
@@ -266,8 +281,9 @@
               // can cut a clean edge at any zoom instead of magnifying pixels.
               async streets(z, x, y, d, km) {
                 const base = await this.vector;
+                if (this.disposed) throw new Error('disposed');
                 if (!base || !mvt) throw new Error('no vector tiles');
-                const res = await fetch(base.replace('{z}', z).replace('{x}', x).replace('{y}', y));
+                const res = await fetch(base.replace('{z}', z).replace('{x}', x).replace('{y}', y), { signal: this.requests.signal });
                 if (!res.ok) throw new Error('vector tile unavailable');
                 const tile = new mvt.VectorTile(new mvt.Pbf(await res.arrayBuffer()));
                 if (this.disposed) throw new Error('disposed');
@@ -320,6 +336,7 @@
 
               dispose() {
                 this.disposed = true;
+                this.requests.abort();
                 for (const mesh of this.group.children) { mesh.geometry.dispose(); mesh.material.uniforms.uMap.value.dispose(); mesh.material.dispose(); }
                 this.group.removeFromParent();
               }

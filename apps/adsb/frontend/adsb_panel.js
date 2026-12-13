@@ -72,6 +72,14 @@
                                     </svg>3D map
                                 </button>
                             </div>
+                            <details data-adsb-privacy>
+                                <summary>Outside data</summary>
+                                <p>These choices apply to this browser across the aircraft table and both maps.</p>
+                                <label><input type="checkbox" data-adsb-opt="map"> Map data</label>
+                                <p>OpenStreetMap (2D), AWS and OpenFreeMap (3D) receive requests for tiles in the area you view. This can reveal the approximate receiver area.</p>
+                                <label><input type="checkbox" data-adsb-opt="lookups"> Aircraft lookups</label>
+                                <p>Send aircraft hex codes to adsbdb.com and planespotters.net for identification and photos, and callsigns to adsbdb.com for routes.</p>
+                            </details>
                         </div>
                     </div>
                 </section>
@@ -103,6 +111,18 @@
                     </div>
                 </section>
             `;
+            this._syncPrivacy = () => {
+                for (const input of root.querySelectorAll('[data-adsb-opt]')) {
+                    input.checked = !!window.AdsbMap3d?.net?.preferences?.[input.dataset.adsbOpt];
+                }
+            };
+            for (const input of root.querySelectorAll('[data-adsb-opt]')) {
+                input.addEventListener('change', () => {
+                    window.AdsbMapModal?.close();
+                    window.AdsbMap3dModal?.close();
+                    window.AdsbMap3d.net.preferences.set(input.dataset.adsbOpt, input.checked);
+                });
+            }
             this._root.querySelector('[data-adsb-start]').addEventListener('click', () => this._start());
             this._root.querySelector('[data-adsb-stop]').addEventListener('click', () => this._stop());
             this._root.querySelector('[data-adsb-keep-running]')
@@ -114,11 +134,17 @@
         }
 
         show() {
+            this._syncPrivacy();
+            window.addEventListener('adsb-privacy-change', this._syncPrivacy);
             this._refresh();
             this._statusTimer = setInterval(() => this._refresh(), 2000);
         }
 
         hide() {
+            window.removeEventListener('adsb-privacy-change', this._syncPrivacy);
+            window.AdsbMapModal?.close();
+            window.AdsbMap3dModal?.close();
+            window.AdsbFlightModal?.close();
             clearInterval(this._statusTimer);
             this._statusTimer = null;
         }

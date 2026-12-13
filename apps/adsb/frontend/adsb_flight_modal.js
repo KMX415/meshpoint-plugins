@@ -51,13 +51,6 @@ class AdsbFlightModal {
 
         const body = modal.querySelector('.pdm-modal__body');
         body.appendChild(this._buildLayer('Flight', this._flightRows(aircraft, !!metric)));
-        const aircraftLayer = this._buildLayer('Aircraft', [{ key: 'Registration', val: 'looking up…' }]);
-        const routeLayer = this._buildLayer('Route', [{ key: 'Route', val: 'looking up…' }]);
-        const photoLayer = this._buildLayer('Photo', [{ key: 'Photo', val: 'looking up…' }]);
-        body.appendChild(aircraftLayer);
-        body.appendChild(routeLayer);
-        body.appendChild(photoLayer);
-
         modal.querySelector('.pdm-modal__close').addEventListener('click', () => this.close());
         overlay.addEventListener('click', () => this.close());
         overlay.appendChild(modal);
@@ -67,12 +60,29 @@ class AdsbFlightModal {
         document.addEventListener('keydown', this._onKeyDown);
         modal.querySelector('.pdm-modal__close').focus();
 
-        this._loadAircraft(aircraft.hex, aircraftLayer);
-        this._loadRoute(aircraft.flight, routeLayer);
-        this._loadPhoto(aircraft.hex, photoLayer);
+        if (window.AdsbMap3d?.net?.preferences?.lookups === true) {
+            this._requests = new AbortController();
+            const { signal } = this._requests;
+            for (const [label, key, load, value] of [
+                ['Aircraft', 'Registration', this._loadAircraft, aircraft.hex],
+                ['Route', 'Route', this._loadRoute, aircraft.flight],
+                ['Photo', 'Photo', this._loadPhoto, aircraft.hex],
+            ]) {
+                const layer = this._buildLayer(label, [{ key, val: 'Looking up...' }]);
+                body.appendChild(layer);
+                load.call(this, value, layer, signal);
+            }
+        } else {
+            body.appendChild(this._buildLayer('Aircraft lookups', [
+                { key: 'Off', val: 'Enable aircraft lookups under ADS-B > Outside data to see registration, route and photos.' },
+            ]));
+        }
     }
 
     close() {
+        this._requests?.abort();
+        this._requests = null;
+        this._overlay?.querySelector('img.adsb-photo')?.removeAttribute('src');
         document.removeEventListener('keydown', this._onKeyDown);
         if (this._overlay) {
             this._overlay.remove();
@@ -108,10 +118,10 @@ class AdsbFlightModal {
         ];
     }
 
-    async _loadAircraft(hex, layer) {
+    async _loadAircraft(hex, layer, signal) {
         if (!hex) return this._replaceLayer(layer, [{ key: 'Registration', val: 'no hex' }]);
         try {
-            const res = await fetch(`https://api.adsbdb.com/v0/aircraft/${encodeURIComponent(hex.toUpperCase())}`);
+            const res = await fetch(`https://api.adsbdb.com/v0/aircraft/${encodeURIComponent(hex.toUpperCase())}`, { signal });
             if (!res.ok) return this._replaceLayer(layer, [{ key: 'Registration', val: 'not found in adsbdb.com' }]);
             const data = ((await res.json()).response || {}).aircraft || {};
             this._replaceLayer(layer, [
@@ -125,11 +135,11 @@ class AdsbFlightModal {
         }
     }
 
-    async _loadRoute(flight, layer) {
+    async _loadRoute(flight, layer, signal) {
         const callsign = (flight || '').trim();
         if (!callsign) return this._replaceLayer(layer, [{ key: 'Route', val: 'no callsign' }]);
         try {
-            const res = await fetch(`https://api.adsbdb.com/v0/callsign/${encodeURIComponent(callsign)}`);
+            const res = await fetch(`https://api.adsbdb.com/v0/callsign/${encodeURIComponent(callsign)}`, { signal });
             if (!res.ok) return this._replaceLayer(layer, [{ key: 'Route', val: 'not found in adsbdb.com' }]);
             const route = ((await res.json()).response || {}).flightroute || {};
             const airport = (a) => (a && a.icao_code ? `${a.icao_code} : ${a.name || a.municipality || ''}` : 'n/a');
@@ -147,18 +157,28 @@ class AdsbFlightModal {
         }
     }
 
-    async _loadPhoto(hex, layer) {
+    async _loadPhoto(hex, layer, signal) {
         if (!hex) return this._replaceLayer(layer, [{ key: 'Photo', val: 'no hex' }]);
         try {
-            const res = await fetch(`https://api.planespotters.net/pub/photos/hex/${encodeURIComponent(hex.toUpperCase())}`);
+            const res = await fetch(`https://api.planespotters.net/pub/photos/hex/${encodeURIComponent(hex.toUpperCase())}`, { signal });
             if (!res.ok) return this._replaceLayer(layer, [{ key: 'Photo', val: 'lookup failed' }]);
             const data = await res.json();
+            // A late response must never start a thumbnail request after close or replacement.
+            if (signal?.aborted) return;
             const photo = (data.photos || [])[0];
-            if (!photo) return this._replaceLayer(layer, [{ key: 'Photo', val: 'no photo found' }]);
+            if (!photo || !this._photoUrl(photo.thumbnail_large?.src) || !this._photoUrl(photo.link)) return this._replaceLayer(layer, [{ key: 'Photo', val: 'no photo found' }]);
             this._replaceLayer(layer, [{ el: this._photoRow(photo) }]);
         } catch (_e) {
             this._replaceLayer(layer, [{ key: 'Photo', val: 'lookup failed' }]);
         }
+    }
+
+    _photoUrl(value) {
+        try {
+            const url = new URL(value);
+            return url.protocol === 'https:' && (url.hostname === 'planespotters.net'
+                || url.hostname.endsWith('.planespotters.net'));
+        } catch (_e) { return false; }
     }
 
     /**
@@ -185,18 +205,19 @@ class AdsbFlightModal {
         img.width = photo.thumbnail_large.size.width;
         img.height = photo.thumbnail_large.size.height;
         img.addEventListener('error', () => {
-            wrap.innerHTML = `<span class="pdm-row__val">Photo failed to load in this browser -- <a href="${this._esc(photo.link)}" target="_blank" rel="noopener noreferrer">view on planespotters.net</a></span>`;
+            link.textContent = 'Photo unavailable. View on planespotters.net';
         }, { once: true });
 
         link.appendChild(img);
         wrap.appendChild(link);
 
-        const credit = document.createElement('div');
-        credit.className = 'pdm-row';
-        credit.innerHTML = `
-            <span class="pdm-row__key">Credit:</span>
-            <span class="pdm-row__val">${this._esc(photo.photographer || 'unknown')} · <a href="${this._esc(photo.link)}" target="_blank" rel="noopener noreferrer">planespotters.net</a></span>
-        `;
+        const credit = this._row('Credit', photo.photographer || 'unknown');
+        const source = document.createElement('a');
+        source.href = photo.link;
+        source.target = '_blank';
+        source.rel = 'noopener noreferrer';
+        source.textContent = 'planespotters.net';
+        credit.append(' ', source);
 
         const group = document.createElement('div');
         group.appendChild(wrap);

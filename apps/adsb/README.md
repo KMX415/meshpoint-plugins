@@ -39,6 +39,24 @@ is saved only by a Start that changes it, because dump1090's units are fixed
 for the life of the process; the box stays locked while receiving. The default
 is metric, as before.
 
+## Outside data
+
+Open **ADS-B > Outside data** to choose which services this browser may contact.
+Both settings start off and apply to the aircraft table and both maps. A previous
+3D-only choice does not grant permission for the other views. The 3D map also
+offers these controls on first use and in its settings.
+
+- **Map data** enables OpenStreetMap tiles from `tile.openstreetmap.org` in 2D.
+  In 3D it enables AWS elevation tiles and OpenFreeMap vector tiles. Tile requests
+  reveal the area being viewed. With this off, the 2D map still shows aircraft
+  and trails without a basemap and the 3D view uses a flat grid.
+- **Aircraft lookups** enables aircraft identification by hex code on adsbdb.com.
+  Opening flight details also sends the callsign to adsbdb.com for the usual
+  route and the hex code to planespotters.net for a photo. With this off,
+  flight details show only local data. Disabling lookups clears cached identities.
+
+Closing a view cancels pending work. Requests already sent cannot be recalled.
+
 ## 3D map
 
 **3D map** (next to **Map**) opens a full-window three.js view: aircraft as
@@ -59,22 +77,9 @@ requests. three.js and the vector-tile decoders ship with the plugin
 (`frontend/adsb_map3d_vendor.js`, with their license notices; see `vendor/` for how
 it is built), so the map loads no code from a CDN and works with no internet at all.
 
-Two switches control what the browser may ask outside services for. **Both are off
-until you turn them on**: the first time the map opens it asks, and the settings
-panel keeps both under **Outside data**. Changing one reloads the map.
-
-- **Map data** -- terrain elevation from `s3.amazonaws.com/elevation-tiles-prod`
-  (Mapzen Terrarium), and roads, water and place names from OpenStreetMap vector
-  tiles at `tiles.openfreemap.org`. The browser asks for the tiles around the map,
-  so those services can see roughly where the receiver is. Off, the map shows
-  aircraft, trails and range rings over a flat grid.
-- **Lookups** -- registration, type, operator and role by ICAO hex from
-  `api.adsbdb.com` (cached in the browser's local storage), and the route and photo
-  behind the detail panel's **Route & photo** button (adsbdb.com and
-  planespotters.net). The browser sends each aircraft's hex code, and its callsign
-  for the route. Off, aircraft show only what the receiver heard, and the Route &
-  photo button is hidden. Turning lookups off clears the cached results. Closing the
-  map cancels any lookups still in flight.
+With map data enabled, 3D tiles come from AWS (s3.amazonaws.com/elevation-tiles-prod)
+and tiles.openfreemap.org. Aircraft identities are cached in this browser when
+lookups are enabled. Turning lookups off hides **Route & photo** in the 3D view.
 
 If the device has no latitude/longitude, the map centers on the aircraft heard and
 shows no receiver marker, range rings, distances or bearings (it sorts by altitude).
