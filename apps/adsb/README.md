@@ -54,19 +54,35 @@ in the browser. The view centres on the device's configured
 latitude/longitude, or on the first aircraft heard when none is set. Trails
 cover only what was received while the map was open.
 
-Like the 2D map, it runs entirely in the browser and needs that browser to
-have internet access; the Meshpoint itself makes no extra requests:
+The map runs entirely in the browser, and the Meshpoint itself makes no extra
+requests. three.js and the vector-tile decoders ship with the plugin
+(`frontend/adsb_map3d_vendor.js`, with their license notices; see `vendor/` for how
+it is built), so the map loads no code from a CDN and works with no internet at all.
 
-- three.js 0.187 from `cdn.jsdelivr.net`, fetched when the map is first opened
-- terrain elevation tiles from `s3.amazonaws.com/elevation-tiles-prod` (Mapzen Terrarium)
-- roads and water from OpenStreetMap vector tiles at `tiles.openfreemap.org`
-  (decoded with `@mapbox/vector-tile` and `pbf` from `cdn.jsdelivr.net`), so
-  streets stay sharp at any zoom
-- registration and type by ICAO hex from `api.adsbdb.com`; results are cached in the
-  browser's local storage
+Two switches control what the browser may ask outside services for. **Both are off
+until you turn them on**: the first time the map opens it asks, and the settings
+panel keeps both under **Outside data**. Changing one reloads the map.
+
+- **Map data** -- terrain elevation from `s3.amazonaws.com/elevation-tiles-prod`
+  (Mapzen Terrarium), and roads, water and place names from OpenStreetMap vector
+  tiles at `tiles.openfreemap.org`. The browser asks for the tiles around the map,
+  so those services can see roughly where the receiver is. Off, the map shows
+  aircraft, trails and range rings over a flat grid.
+- **Lookups** -- registration, type, operator and role by ICAO hex from
+  `api.adsbdb.com` (cached in the browser's local storage), and the route and photo
+  behind the detail panel's **Route & photo** button (adsbdb.com and
+  planespotters.net). The browser sends each aircraft's hex code, and its callsign
+  for the route. Off, aircraft show only what the receiver heard, and the Route &
+  photo button is hidden. Turning lookups off clears the cached results. Closing the
+  map cancels any lookups still in flight.
+
+If the device has no latitude/longitude, the map centers on the aircraft heard and
+shows no receiver marker, range rings, distances or bearings (it sorts by altitude).
 
 The settings panel's **Hide RX** button (or `X`) hides the receiver marker and the
-range rings, which are centered on it, for screenshots and recordings. Press `G`
+range rings, which are centered on it, for screenshots and recordings. It only hides
+what is drawn: with Map data on, tile requests can still show the receiver's area to
+the tile services. Press `G`
 for a small performance readout (frame rate, GPU time when the browser allows it,
 draw calls). The map redraws at up to 60 frames a second while the camera moves
 and at about 30 when idle.
@@ -79,7 +95,7 @@ service roles from the owner name rely on the adsbdb lookup, so they appear a
 moment after an aircraft is first seen. Gliders, balloons, airships and drones get
 their own models when the aircraft database names them, and airliners show two,
 three or four engines to match the type. City names and airports are labelled
-from the same vector tiles; the **Places** toggle (or `P`) hides them.
+from the same vector tiles (when Map data is on); the **Places** toggle (or `P`) hides them.
 
 It needs WebGL 2. Tested in desktop Chromium against a live dump1090 feed
 through a stand-in dashboard shell; not yet tested inside a running Meshpoint.

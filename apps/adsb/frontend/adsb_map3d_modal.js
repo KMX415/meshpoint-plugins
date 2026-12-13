@@ -24,10 +24,8 @@
 (function (NS) {
     'use strict';
 
-    const THREE_CDN = 'https://cdn.jsdelivr.net/npm/three@0.187.0', MVT_CDN = 'https://cdn.jsdelivr.net/npm';
     const BLOOM = 0.3;   // bloom strength at Glow 1.0
     const MILE = 1.609344, STALE_HIDE_SECONDS = 60, POLL_MS = 1000;
-    const META_KEY = 'adsb3d.meta.v2', META_TTL = 7 * 86400e3, META_MISS_TTL = 6 * 3600e3;
     const HOLO = { standard: '#2fe6ff', military: '#c3ff7a', police: '#4f9bff', rescue: '#ffb348', fire: '#ff5a36', news: '#c77dff' };
     const EMERGENCY = { 7500: 'HIJACK', 7600: 'RADIO FAIL', 7700: 'EMERGENCY' };
 
@@ -78,28 +76,20 @@
 
     const ENDPOINTS = { status: '/api/adsb/status', device: '/api/device' };
 
-    let libsPromise = null;
+    // three.js, its add-ons and the vector-tile decoders ship with the plugin (adsb_map3d_vendor.js),
+    // so the map loads no code from anywhere else.
     function loadLibs() {
-        if (!libsPromise) {
-            const addon = (p) => import(`${THREE_CDN}/examples/jsm/${p}/+esm`);
-            libsPromise = Promise.all([
-                import(`${THREE_CDN}/+esm`),
-                addon('controls/OrbitControls.js'), addon('postprocessing/EffectComposer.js'),
-                addon('postprocessing/RenderPass.js'), addon('postprocessing/UnrealBloomPass.js'),
-                addon('postprocessing/OutputPass.js'), addon('postprocessing/ShaderPass.js'), addon('postprocessing/SMAAPass.js'), addon('renderers/CSS2DRenderer.js'),
-                addon('utils/BufferGeometryUtils.js'),
-                // Vector-tile decoding for the street layer; the map still works without it.
-                Promise.all([import(`${MVT_CDN}/@mapbox/vector-tile@2.0.3/+esm`), import(`${MVT_CDN}/pbf@4.0.1/+esm`)])
-                    .then(([vt, pbf]) => ({ VectorTile: vt.VectorTile, Pbf: pbf.default || pbf.Pbf })).catch(() => null),
-            ]).then(([THREE, oc, ec, rp, bp, op, sp, smaa, css, bgu, mvt]) => ({
-                THREE, OrbitControls: oc.OrbitControls, EffectComposer: ec.EffectComposer, RenderPass: rp.RenderPass,
-                UnrealBloomPass: bp.UnrealBloomPass, OutputPass: op.OutputPass, ShaderPass: sp.ShaderPass, SMAAPass: smaa.SMAAPass,
-                CSS2DRenderer: css.CSS2DRenderer, CSS2DObject: css.CSS2DObject,
-                scene: NS.createScene(THREE, bgu.mergeGeometries, mvt),
-            })).catch((err) => { libsPromise = null; throw err; });
-        }
-        return libsPromise;
+        const v = NS.vendor;
+        if (!v || !NS.net) return Promise.reject(new Error('The 3D map files are incomplete.'));
+        return Promise.resolve({ ...v, scene: NS.createScene(v.THREE, v.mergeGeometries, v.mvt) });
     }
+
+    // localStorage that never throws (blocked storage just means nothing is remembered).
+    const browserStorage = {
+        getItem(key) { try { return localStorage.getItem(key); } catch (_e) { return null; } },
+        setItem(key, value) { try { localStorage.setItem(key, value); } catch (_e) { /* ignore */ } },
+        removeItem(key) { try { localStorage.removeItem(key); } catch (_e) { /* ignore */ } },
+    };
 
     const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
     const num = (n) => (n == null ? '--' : Math.round(n).toLocaleString('en-US'));
@@ -119,14 +109,23 @@
                         <div><b data-a3d="stat-pos">0</b><label>ON MAP</label></div>
                         <div><b data-a3d="stat-max">--</b><label data-a3d="stat-max-label">MAX RANGE</label></div>
                     </div>
-                    <div class="a3d-sort" data-a3d="sort"><label>SORT</label><button type="button" data-sort="dist" class="on">DISTANCE</button><button type="button" data-sort="alt">ALTITUDE</button><button type="button" data-sort="call">CALLSIGN</button></div>
+                    <div class="a3d-sort" data-a3d="sort"><label>SORT</label><button type="button" data-sort="dist" data-a3d="sort-dist" class="on">DISTANCE</button><button type="button" data-sort="alt">ALTITUDE</button><button type="button" data-sort="call">CALLSIGN</button></div>
                 </header>
                 <ul class="a3d-list" data-a3d="list"></ul>
                 <div class="a3d-empty" data-a3d="empty" hidden>NO AIRCRAFT IN RANGE</div>
                 <div class="a3d-grip" data-a3d="grip" role="separator" aria-orientation="vertical" aria-label="Resize the aircraft list" tabindex="0" title="Drag to resize the list (double-click to reset)"></div>
-                <footer>Streets &copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors, <a href="https://openmaptiles.org/" target="_blank" rel="noopener">OpenMapTiles</a>, <a href="https://openfreemap.org/" target="_blank" rel="noopener">OpenFreeMap</a> · Terrain: Mapzen Terrarium · Identity: adsbdb.com</footer>
+                <footer data-a3d="credits"></footer>
             </aside>
             <main class="a3d-view" data-a3d="view">
+                <div class="a3d-gate" data-a3d="gate" hidden>
+                    <div class="a3d-gate-card">
+                        <h3>OUTSIDE DATA</h3>
+                        <p>The 3D map works on its own: aircraft, trails and range rings over a flat grid. It can also ask outside services for more. Both are off unless you turn them on, and you can change this later in the settings.</p>
+                        <label><input type="checkbox" data-a3d="g-map"><span><b>MAP DATA</b> Terrain, roads, water and place names, from AWS (elevation) and OpenFreeMap. Your browser asks for the tiles around the map, so those services can see roughly where the receiver is.</span></label>
+                        <label><input type="checkbox" data-a3d="g-lookups"><span><b>AIRCRAFT LOOKUPS</b> Registration, type, operator, route and photo, from adsbdb.com and planespotters.net. Your browser sends each aircraft's ICAO hex code (and callsign for the route).</span></label>
+                        <button type="button" data-a3d="g-go">OPEN MAP</button>
+                    </div>
+                </div>
                 <div class="a3d-hud">
                     <div><span class="a3d-clock" data-a3d="clock"></span><span data-a3d="cam"></span></div>
                     <div class="a3d-loading" data-a3d="loading"><span>TERRAIN</span><div><i></i></div></div>
@@ -151,6 +150,12 @@
                         <button type="button" data-a3d="t-places" class="on" title="City names and airports (P)">PLACES</button>
                         <button type="button" data-a3d="t-hiderx" title="Hide the receiver marker and range rings, for screenshots and recordings (X)">HIDE RX</button>
                     </div>
+                    <div class="a3d-set-head">OUTSIDE DATA</div>
+                    <div class="a3d-set-toggles">
+                        <button type="button" data-a3d="t-extmap" title="Terrain, roads, water and place names from AWS and OpenFreeMap. Your browser asks for the tiles around the map, so those services can see roughly where the receiver is. Changing this reloads the map.">MAP DATA</button>
+                        <button type="button" data-a3d="t-extlookups" title="Registration, type, operator, route and photo by aircraft, from adsbdb.com and planespotters.net. Your browser sends each aircraft's hex code. Changing this reloads the map.">LOOKUPS</button>
+                    </div>
+                    <p class="a3d-set-note">Both are off until you turn them on. HIDE RX only hides the marker and rings: map tile requests can still show the receiver's area to the services that serve them.</p>
                     <div class="a3d-set-head">VIEW</div>
                     <label title="Vertical exaggeration of terrain and altitude"><span>ALT ×</span><input data-a3d="t-exag" type="range" min="1" max="8" step="0.5" value="3"><b data-a3d="t-exag-v">3</b></label>
                     <label title="Glow around aircraft, trails and streets"><span>GLOW</span><input data-a3d="t-glow" type="range" min="0" max="1.5" step="0.1" value="1"><b data-a3d="t-glow-v">1.0</b></label>
@@ -179,52 +184,17 @@
             </main>
         </div>`;
 
-    // ------------------------------------------------------------ identity cache
-    const meta = (function () {
-        let store = {};
-        try { store = JSON.parse(localStorage.getItem(META_KEY)) || {}; } catch (_e) { store = {}; }
-        const queue = [], pending = new Set(), retryAt = new Map(), RETRY_MS = 5 * 60e3;
-        let active = 0, enabled = true;
-        const save = () => {
-            const now = Date.now(), keys = Object.keys(store);
-            for (const k of keys) if (now - store[k].at > META_TTL) delete store[k];
-            try { localStorage.setItem(META_KEY, JSON.stringify(store)); } catch (_e) { /* storage full or blocked */ }
-        };
-        async function pump() {
-            while (enabled && active < 2 && queue.length) {
-                const hex = queue.shift();
-                active++;
-                try {
-                    const res = await fetch(`https://api.adsbdb.com/v0/aircraft/${encodeURIComponent(hex.toUpperCase())}`);
-                    if (res.ok) {
-                        const d = ((await res.json()).response || {}).aircraft || {};
-                        const clean = (v, n) => String(v || '').replace(/[^ -~]/g, '').trim().slice(0, n);
-                        store[hex] = { at: Date.now(), r: clean(d.registration, 12).toUpperCase(), t: clean(d.icao_type, 6).toUpperCase(),
-                            desc: clean(`${d.manufacturer || ''} ${d.type || ''}`, 40).toUpperCase(), own: clean(d.registered_owner, 44) };
-                    } else if (res.status === 404) store[hex] = { at: Date.now(), miss: true };
-                    else retryAt.set(hex, Date.now() + RETRY_MS);
-                    save();
-                } catch (_e) { retryAt.set(hex, Date.now() + RETRY_MS); }   // offline or blocked: positions keep working without identity
-                pending.delete(hex); active--;
-            }
-        }
-        return {
-            get(hex) {
-                const m = store[hex];
-                if (m && Date.now() - m.at < (m.miss ? META_MISS_TTL : META_TTL)) return m;
-                if (enabled && !pending.has(hex) && !(retryAt.get(hex) > Date.now()) && /^[0-9a-f]{6}$/i.test(hex)) { pending.add(hex); queue.push(hex); pump(); }
-                return m || null;
-            },
-            setEnabled(on) { enabled = on; if (on) pump(); else { queue.length = 0; pending.clear(); } },
-        };
-    })();
-
     // ------------------------------------------------------------ one open map
-    function startSession(root, libs, first) {
+    // opts: { map, lookups, homeKnown } -- which outside services the user allowed, and whether the
+    // receiver's own position is known (when it is not, the map centers on the aircraft and shows
+    // nothing measured from the receiver).
+    function startSession(root, libs, first, opts) {
         const { THREE, OrbitControls, EffectComposer, RenderPass, UnrealBloomPass, OutputPass, ShaderPass, SMAAPass, CSS2DRenderer, CSS2DObject } = libs;
         const { Terrain, createAircraftModel, Trail, TRAIL_INTERVAL } = libs.scene;
         const { toX, toZ, distanceMiles, bearingDegrees, FT2KM, KT2KMS, D2R, altitudeCSS } = NS.geo;
         const ID = NS.identity;
+        const { homeKnown } = opts;
+        const meta = NS.net.createMeta({ fetch: (...args) => window.fetch(...args), storage: browserStorage, allowed: () => opts.lookups });
         const q = (name) => root.querySelector(`[data-a3d="${name}"]`);
         const view = q('view');
         const shared = { uTime: { value: 0 }, uExag: { value: 3 }, uStreets: { value: 1 }, palette: {} };
@@ -372,7 +342,7 @@
         disposers.push(() => window.removeEventListener('resize', reclamp));
 
         // ---- world
-        const terrain = new Terrain(scene, renderer, shared);
+        const terrain = new Terrain(scene, renderer, shared, { external: opts.map });
         const loading = q('loading');
         terrain.onProgress = (done, total) => {
             loading.querySelector('i').style.width = `${done / total * 100}%`;
@@ -455,7 +425,7 @@
 
         // ---- aircraft
         const crafts = new Map();
-        let latest = [], selected = null, following = false, lostRecord = null, sort = 'dist';
+        let latest = [], selected = null, following = false, lostRecord = null, sort = homeKnown ? 'dist' : 'alt';
         // The pulsing brackets sit inside a wrapper: CSS2DRenderer owns the wrapper's
         // transform, and animating the same element would scale its screen offset too.
         const reticleEl = document.createElement('div');
@@ -587,7 +557,7 @@
             renderList();
         });
         function renderList() {
-            const key = { dist: (a) => (a.pos ? a.dist : 1e6 + (a.alt || 0)), alt: (a) => -(a.alt == null ? -1e6 : a.alt), call: (a) => a.callsign }[sort];
+            const key = { dist: (a) => (a.rel ? a.dist : 1e6 + (a.alt || 0)), alt: (a) => -(a.alt == null ? -1e6 : a.alt), call: (a) => a.callsign }[sort];
             const sorted = [...latest].sort((a, b) => (a.pos === b.pos ? 0 : a.pos ? -1 : 1) || (key(a) > key(b) ? 1 : key(a) < key(b) ? -1 : 0));
             const live = new Set();
             for (const a of sorted) {
@@ -605,7 +575,7 @@
                     el.querySelector('.a3d-ico').innerHTML = ID.iconSVG(a.kind, a.role, 'tilt', a.cls);
                 }
                 const emergency = EMERGENCY[a.squawk];
-                const sig = [a.callsign, a.name, a.role, a.alt, a.vr, a.speed, a.pos ? a.dist.toFixed(1) : '', a.pos ? ID.compass(a.bearing) : '', emergency, metric, themeName].join('|');
+                const sig = [a.callsign, a.name, a.role, a.alt, a.vr, a.speed, a.rel ? a.dist.toFixed(1) : '', a.rel ? ID.compass(a.bearing) : '', emergency, metric, themeName].join('|');
                 if (row.sig !== sig) {
                     row.sig = sig;
                     const tag = emergency ? `<span class="a3d-tag alert">${emergency}</span>` : a.role !== 'standard' ? `<span class="a3d-tag" style="--c:${ID.ROLE_COLOR[a.role]}">${a.role.toUpperCase()}</span>` : '';
@@ -613,7 +583,7 @@
                     const badge = ID.badgeSVG(a), wordmark = badge.includes('a3d-wordmark');
                     el.querySelector('[data-f="model"]').innerHTML = badge + `<span>${esc(a.airline && !wordmark ? `${a.airline.name} · ${a.name}` : a.name)}</span>`;
                     el.querySelector('.a3d-alt').innerHTML = `${U.alt(a.alt)}<small> ${U.altUnit()}</small> <i>${trend(a.vr)}</i>`;
-                    el.querySelector('[data-f="where"]').textContent = a.pos ? `${U.speed(a.speed)} ${U.speedUnit()} · ${U.dist(a.dist)} ${U.distUnit()} ${ID.compass(a.bearing)}` : 'NO POSITION';
+                    el.querySelector('[data-f="where"]').textContent = a.rel ? `${U.speed(a.speed)} ${U.speedUnit()} · ${U.dist(a.dist)} ${U.distUnit()} ${ID.compass(a.bearing)}` : a.pos ? `${U.speed(a.speed)} ${U.speedUnit()}` : 'NO POSITION';
                     el.style.setProperty('--alt', altitudeCSS(a.alt));
                 }
                 el.classList.toggle('nopos', !a.pos);
@@ -661,9 +631,9 @@
             const cell = (label, value, unit, cls) => `<div class="a3d-cell ${cls || ''}"><label>${label}</label><b>${value}</b>${unit ? `<small>${unit}</small>` : ''}</div>`;
             q('d-grid').innerHTML = [
                 cell('ALTITUDE', `<span style="color:${altitudeCSS(a.alt)}">${U.alt(a.alt)}</span>`, U.altUnit(), 'big'),
-                cell('DISTANCE', a.pos ? U.dist(a.dist) : '--', U.distUnit(), 'big accent'),
+                cell('DISTANCE', a.rel ? U.dist(a.dist) : '--', U.distUnit(), 'big accent'),
                 cell('SPEED', U.speed(a.speed), U.speedUnit()),
-                cell('LOOK', a.pos ? `${ID.compass(a.bearing)} <em>${Math.round(a.bearing)}°</em>` : '--', '', 'accent'),
+                cell('LOOK', a.rel ? `${ID.compass(a.bearing)} <em>${Math.round(a.bearing)}°</em>` : '--', '', 'accent'),
                 cell('VERT RATE', `${U.vr(a.vr)} ${trend(a.vr)}`, U.vrUnit()),
                 cell('TRACK', a.track == null ? '--' : `${Math.round(a.track)}° <em>${ID.compass(a.track)}</em>`),
                 cell('SQUAWK', esc(a.squawk || '--'), '', emergency ? 'alert' : ''),
@@ -690,7 +660,7 @@
         }
         q('d-close').addEventListener('click', () => select(null));
         q('d-follow').addEventListener('click', () => { following = !following; renderDetail(); });
-        q('d-more').hidden = !window.AdsbFlightModal;
+        q('d-more').hidden = !window.AdsbFlightModal || !opts.lookups;
         q('d-more').addEventListener('click', () => {
             const a = latest.find((x) => x.hex === selected) || lostRecord;
             if (a && window.AdsbFlightModal) window.AdsbFlightModal.show(a.raw, metric);
@@ -749,8 +719,10 @@
         // screenshot or recording does not show where the antenna is. The RINGS button keeps its own state.
         let ringsOn = true, hideRx = false;
         function applyRx() {
-            beacon.visible = beaconLabel.visible = !hideRx;
-            rings.visible = ringsOn && !hideRx;
+            // Also hidden when the receiver's position is unknown: they would be centered on a guess.
+            const shown = !hideRx && homeKnown;
+            beacon.visible = beaconLabel.visible = shown;
+            rings.visible = ringsOn && shown;
             showPlaces();
         }
         const toggle = (name, fn) => { const b = q(name); b.addEventListener('click', () => fn(b.classList.toggle('on'))); return b; };
@@ -762,10 +734,30 @@
             x: toggle('t-hiderx', (on) => { hideRx = on; applyRx(); try { localStorage.setItem('adsb3d.hiderx', on ? 'on' : 'off'); } catch (_e) { /* ignore */ } }),
             p: toggle('t-places', (on) => { show.places = on; showPlaces(); }),
         };
-        // Aircraft identity lookups are always on; the old IDENT setting did nothing useful once results were cached.
-        try { localStorage.removeItem('adsb3d.ident'); } catch (_e) { /* ignore */ }
-        meta.setEnabled(true);
+        // The old IDENT button is gone; drop what it saved.
+        browserStorage.removeItem('adsb3d.ident');
+        if (!homeKnown) {
+            q('sort-dist').hidden = true; q('sort').querySelector('[data-sort="alt"]').classList.add('on');
+            q('t-rings').hidden = true; q('t-hiderx').hidden = true;
+        }
+        // Outside data: the choice is saved, then the map reloads so it starts again with it.
+        const priv = NS.net.privacy(browserStorage);
+        const outside = (name, button) => {
+            q(button).classList.toggle('on', priv[name]);
+            q(button).addEventListener('click', () => {
+                const on = !priv[name];
+                priv.set(name, on);
+                if (name === 'lookups' && !on) NS.net.forgetIdentities(browserStorage);
+                root.dispatchEvent(new CustomEvent('a3d-reopen'));
+            });
+        };
+        outside('map', 't-extmap'); outside('lookups', 't-extlookups');
+        q('credits').innerHTML = (opts.map
+            ? 'Streets &copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors, <a href="https://openmaptiles.org/" target="_blank" rel="noopener">OpenMapTiles</a>, <a href="https://openfreemap.org/" target="_blank" rel="noopener">OpenFreeMap</a> · Terrain: Mapzen Terrarium'
+            : 'Map data off')
+            + (opts.lookups ? ' · Identity: adsbdb.com' : ' · Lookups off');
         try { if (localStorage.getItem('adsb3d.hiderx') === 'on') { q('t-hiderx').classList.add('on'); hideRx = true; applyRx(); } } catch (_e) { /* ignore */ }
+        applyRx();   // also hides the marker and rings at once when the receiver position is unknown
         // Glow and brightness act on the rendered scene only, and are remembered.
         const dial = (name, key, apply, fallback = 1, format = (v) => v.toFixed(1)) => {
             const input = q(name), out = q(`${name}-v`);
@@ -826,7 +818,9 @@
                 };
                 a.callsign = ID.callsign(a); a.name = ID.modelName(a); a.kind = ID.silhouette(a); a.role = ID.role(a);
                 a.airline = ID.airline(a); a.cls = ID.modelClass(a);
-                if (a.pos) { a.lat = r.lat; a.lon = r.lon; a.dist = distanceMiles(a.lat, a.lon) * MILE; a.bearing = bearingDegrees(a.lat, a.lon); }
+                a.rel = homeKnown && a.pos;
+                if (a.pos) { a.lat = r.lat; a.lon = r.lon; }
+                if (a.rel) { a.dist = distanceMiles(a.lat, a.lon) * MILE; a.bearing = bearingDegrees(a.lat, a.lon); }
                 return a;
             });
             const now = performance.now(), live = new Set();
@@ -849,7 +843,7 @@
             state.querySelector('span').textContent = running ? 'LIVE' : 'STOPPED';
             q('status-msg').textContent = running ? '' : (status.last_error ? String(status.last_error).slice(0, 40).toUpperCase() : 'RECEIVER NOT RUNNING');
             q('stat-total').textContent = latest.length; q('stat-pos').textContent = positioned.length;
-            q('stat-max').textContent = positioned.length ? U.dist(Math.max(...positioned.map((a) => a.dist))).replace(/\.\d$/, '') : '--';
+            q('stat-max').textContent = homeKnown && positioned.length ? U.dist(Math.max(...positioned.map((a) => a.dist))).replace(/\.\d$/, '') : '--';
             q('stat-max-label').textContent = `MAX RANGE ${U.distUnit()}`;
             q('legend-max').textContent = metric ? '13,700 M' : '45,000 FT';
             renderList(); renderDetail();
@@ -968,6 +962,7 @@
             apply, onKey,
             destroy() {
                 if (destroyed) return; destroyed = true;
+                meta.stop();
                 renderer.setAnimationLoop(null); observer.disconnect(); controls.dispose();
                 for (const craft of crafts.values()) craft.dispose();
                 crafts.clear(); terrain.dispose(); composer.dispose();
@@ -997,23 +992,46 @@
             this._overlay = overlay;
             const closeBtn = overlay.querySelector('[data-a3d="close"]');
             closeBtn.addEventListener('click', () => this.close());
+            overlay.addEventListener('a3d-reopen', () => { this.close(); this.show(); });
             document.addEventListener('keydown', this._onKeyDown);
             closeBtn.focus();
             this._open(++this._token);
+        }
+
+        // The first time the map opens: what outside services it may use. Resolves false if the map is closed first.
+        _askOutsideData(priv) {
+            const gate = this._overlay.querySelector('[data-a3d="gate"]');
+            const box = (name) => gate.querySelector(`[data-a3d="${name}"]`);
+            gate.hidden = false;
+            box('g-go').focus();
+            return new Promise((resolve) => {
+                this._gateResolve = resolve;
+                box('g-go').addEventListener('click', () => {
+                    priv.choose({ map: box('g-map').checked, lookups: box('g-lookups').checked });
+                    gate.hidden = true; this._gateResolve = null; resolve(true);
+                });
+            });
         }
 
         async _open(token) {
             const msg = (text) => { const el = this._overlay && this._overlay.querySelector('[data-a3d="msg"]'); if (el) { el.textContent = text; el.hidden = !text; } };
             let libs;
             try { libs = await loadLibs(); } catch (_e) {
-                if (token === this._token) msg('COULD NOT LOAD THE 3D ENGINE (cdn.jsdelivr.net) — CHECK THIS BROWSER\'S INTERNET ACCESS');
+                if (token === this._token) msg('THE 3D MAP FILES DID NOT LOAD — REFRESH THE PAGE');
                 return;
             }
             if (token !== this._token || !this._overlay) return;
+            const priv = NS.net.privacy(browserStorage);
+            if (!priv.asked) {
+                msg('');
+                if (!(await this._askOutsideData(priv)) || token !== this._token || !this._overlay) return;
+            }
             msg('WAITING FOR A POSITION…');
             const device = await this._fetchJson(ENDPOINTS.device);
             let home = device && typeof device.latitude === 'number' && typeof device.longitude === 'number'
                 && (device.latitude || device.longitude) ? [device.latitude, device.longitude] : null;
+            const homeKnown = !!home;
+            const opts = { map: priv.map, lookups: priv.lookups, homeKnown };
             const tick = async () => {
                 if (token !== this._token || !this._overlay) return;
                 const status = await this._fetchJson(ENDPOINTS.status);
@@ -1028,7 +1046,7 @@
                         if (home) {
                             NS.geo.setHome(home[0], home[1]);
                             try {
-                                this._session = startSession(this._overlay, libs, status); msg('');
+                                this._session = startSession(this._overlay, libs, status, opts); msg('');
                             } catch (err) {
                                 console.warn('ADS-B 3D map could not start.', err);
                                 msg('THIS BROWSER COULD NOT START WEBGL'); return;
@@ -1050,6 +1068,7 @@
 
         close() {
             this._token++;
+            if (this._gateResolve) { this._gateResolve(false); this._gateResolve = null; }
             document.removeEventListener('keydown', this._onKeyDown);
             if (this._timer) { clearTimeout(this._timer); this._timer = null; }
             if (this._session) { this._session.destroy(); this._session = null; }

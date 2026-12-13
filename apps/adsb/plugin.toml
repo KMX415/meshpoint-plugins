@@ -10,7 +10,7 @@ executables = ["dump1090"]
 
 
 [frontend]
-scripts = ["frontend/adsb_panel.js", "frontend/adsb_map_modal.js", "frontend/adsb_flight_modal.js", "frontend/adsb_map3d_data.js", "frontend/adsb_map3d_scene.js", "frontend/adsb_map3d_modal.js"]
+scripts = ["frontend/adsb_panel.js", "frontend/adsb_map_modal.js", "frontend/adsb_flight_modal.js", "frontend/adsb_map3d_vendor.js", "frontend/adsb_map3d_net.js", "frontend/adsb_map3d_data.js", "frontend/adsb_map3d_scene.js", "frontend/adsb_map3d_modal.js"]
 styles = ["frontend/adsb_panel.css", "frontend/adsb_map3d.css"]
 
 [hook]

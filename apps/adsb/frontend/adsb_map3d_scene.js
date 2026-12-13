@@ -114,6 +114,9 @@
             // Neutral stand-in so terrain still renders if a vector tile is unavailable.
             const BLANK = Object.assign(document.createElement('canvas'), { width: 2, height: 2 });
             BLANK.getContext('2d').fillRect(0, 0, 2, 2);
+            // Mask for a map with no outside data: all water, so the floor draws as the flat sea grid.
+            const FLAT = Object.assign(document.createElement('canvas'), { width: 2, height: 2 });
+            { const f = FLAT.getContext('2d'); f.fillStyle = '#0000ff'; f.fillRect(0, 0, 2, 2); }
             function loadImage(url) {
               return new Promise((resolve, reject) => {
                 const img = new Image();
@@ -123,14 +126,18 @@
             }
     
             class Terrain {
-              constructor(scene, renderer, uniforms) {
+              // options.external: may the browser ask outside services for terrain, roads and places?
+              // Off (the default): one flat grid tile set, and no request of any kind is made.
+              constructor(scene, renderer, uniforms, options = {}) {
                 this.group = new THREE.Group(); scene.add(this.group);
-                this.renderer = renderer; this.shared = uniforms;
+                this.renderer = renderer; this.shared = uniforms; this.external = !!options.external;
                 this.heights = LEVELS.map(() => new Map());
                 this.loaded = 0; this.total = 0; this.onProgress = null; this.onPlaces = null;
                 this.canvas = document.createElement('canvas'); this.canvas.width = this.canvas.height = DEM;
                 this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
-                this.vector = fetch(VECTOR_TILEJSON).then((r) => (r.ok ? r.json() : null)).then((j) => (j && j.tiles && j.tiles[0]) || null).catch(() => null);
+                this.vector = this.external
+                  ? fetch(VECTOR_TILEJSON).then((r) => (r.ok ? r.json() : null)).then((j) => (j && j.tiles && j.tiles[0]) || null).catch(() => null)
+                  : Promise.resolve(null);
                 this.build();
               }
     
@@ -143,7 +150,8 @@
                   return { x0, x1, y0, y1, rect: new THREE.Vector4(toX(tileLon(x0, z)), toZ(tileLat(y0, z)), toX(tileLon(x1 + 1, z)), toZ(tileLat(y1 + 1, z))) };
                 });
                 LEVELS.forEach((level, i) => {
-                  const b = this.bounds[i], hole = this.bounds[i + 1]?.rect;
+                  if (!this.external && i > 0) return;   // flat floor: the widest level is enough
+                  const b = this.bounds[i], hole = this.external ? this.bounds[i + 1]?.rect : null;
                   const tiles = [];
                   for (let y = b.y0; y <= b.y1; y++) for (let x = b.x0; x <= b.x1; x++) {
                     // Skip coarse tiles entirely hidden by the finer level.
@@ -174,12 +182,16 @@
               async tile({ i, level, hole, x, y, d }) {
                 const { z, segments: N } = level;
                 const km = Math.abs(toX(tileLon(x + 1, z)) - toX(tileLon(x, z)));
-                const [dem, map] = await Promise.all([loadImage(`${DEM_TILES}/${z}/${x}/${y}.png`),
-                  this.streets(z, x, y, d, km).catch(() => ({ canvas: BLANK, size: 2, widths: [1, 1] }))]);
-                this.ctx.drawImage(dem, 0, 0, DEM, DEM);
-                const px = this.ctx.getImageData(0, 0, DEM, DEM).data;
+                const [dem, map] = this.external
+                  ? await Promise.all([loadImage(`${DEM_TILES}/${z}/${x}/${y}.png`),
+                    this.streets(z, x, y, d, km).catch(() => ({ canvas: BLANK, size: 2, widths: [1, 1] }))])
+                  : [null, { canvas: FLAT, size: 2, widths: [1, 1] }];
                 const h = new Float32Array(DEM * DEM);
-                for (let k = 0; k < h.length; k++) h[k] = px[k * 4] * 256 + px[k * 4 + 1] + px[k * 4 + 2] / 256 - 32768;
+                if (dem) {
+                  this.ctx.drawImage(dem, 0, 0, DEM, DEM);
+                  const px = this.ctx.getImageData(0, 0, DEM, DEM).data;
+                  for (let k = 0; k < h.length; k++) h[k] = px[k * 4] * 256 + px[k * 4 + 1] + px[k * 4 + 2] / 256 - 32768;
+                }
                 if (this.disposed) return;
                 this.heights[i].set(`${x}/${y}`, h);
     
@@ -205,7 +217,7 @@
     
                 const texture = new THREE.Texture(map.canvas);
                 // Once uploaded the GPU holds the only copy needed; release the canvas pixels.
-                if (map.canvas !== BLANK) texture.onUpdate = () => { map.canvas.width = map.canvas.height = 0; texture.onUpdate = null; };
+                if (map.canvas !== BLANK && map.canvas !== FLAT) texture.onUpdate = () => { map.canvas.width = map.canvas.height = 0; texture.onUpdate = null; };
                 texture.flipY = false; texture.colorSpace = THREE.NoColorSpace;
                 texture.anisotropy = this.renderer.capabilities.getMaxAnisotropy();
                 texture.wrapS = texture.wrapT = THREE.ClampToEdgeWrapping;

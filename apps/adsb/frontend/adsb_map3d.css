@@ -182,3 +182,16 @@
 }
 .a3d-perf { position: absolute; left: 16px; bottom: 44px; z-index: 5; padding: 4px 8px; font-size: 10px; letter-spacing: .1em; color: var(--a3d-text); background: rgba(3, 9, 16, .78); border-left: 2px solid var(--a3d-pri); pointer-events: none; white-space: nowrap; }
 .a3d-perf[hidden] { display: none; }
+/* First-open question: which outside services the map may use. */
+.a3d-gate { position: absolute; inset: 0; z-index: 30; display: grid; place-items: center; background: rgba(2, 5, 9, .8); backdrop-filter: blur(6px); }
+.a3d-gate[hidden] { display: none; }
+.a3d-gate-card { width: min(520px, calc(100% - 32px)); padding: 22px 24px; display: grid; gap: 14px; background: var(--a3d-panel, #07101a); border: 1px solid var(--a3d-line); border-top: 2px solid var(--a3d-hi); }
+.a3d-gate-card h3 { margin: 0; font-size: 13px; letter-spacing: .24em; color: var(--a3d-pri); }
+.a3d-gate-card p { margin: 0; font-size: 12px; line-height: 1.5; color: var(--a3d-muted); }
+.a3d-gate-card label { display: grid; grid-template-columns: 20px 1fr; gap: 12px; align-items: start; font-size: 12px; line-height: 1.5; color: var(--a3d-muted); cursor: pointer; }
+.a3d-gate-card label b { display: block; margin-bottom: 2px; letter-spacing: .16em; color: var(--a3d-text); }
+.a3d-gate-card input { width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--a3d-pri); }
+.a3d-gate-card button { justify-self: end; padding: 9px 20px; letter-spacing: .2em; color: #000; background: var(--a3d-pri); border: 0; cursor: pointer; }
+.a3d-gate-card button:focus-visible { outline: 2px solid var(--a3d-hi); outline-offset: 2px; }
+.a3d-set-note { margin: 0; font-size: 10px; line-height: 1.45; letter-spacing: .03em; color: var(--a3d-muted); }
+.a3d-overlay button[hidden] { display: none; }
