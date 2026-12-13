@@ -1,5 +1,5 @@
 name = "adsb"
-version = "1.2.1"
+version = "1.2.2"
 meshpoint_api = 1
 provides = ["listener", "routes", "hook"]
 locked = false
