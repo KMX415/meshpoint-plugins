@@ -792,5 +792,108 @@ class SurveyServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(svc.surveys(), [])
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "uses process groups")
+class CancelledStartTests(unittest.IsolatedAsyncioTestCase):
+    """A start cancelled part-way ends the process and frees the dongle. Runs a fake rtl_power."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.modules.pop(PKG + ".service", None)          # bind the real SDR registry, not another test's stub
+        cls.service_mod = importlib.import_module(PKG + ".service")
+        cls.registry = cls.service_mod.sdr_registry
+
+    @classmethod
+    def tearDownClass(cls):
+        sys.modules.pop(PKG + ".service", None)
+
+    def setUp(self):
+        import os
+        import tempfile
+        from unittest import mock
+        self.registry._owner = None
+        self.addCleanup(setattr, self.registry, "_owner", None)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.exe = Path(tmp.name) / "rtl_power"
+        patcher = mock.patch.dict(os.environ, {"PATH": tmp.name + os.pathsep + os.environ.get("PATH", "")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.svc = self.service_mod.SpectrumService({"region": "KR"}, "KR")
+
+    def fake_rtl_power(self, script):
+        self.exe.write_text("#!/bin/sh\n" + script)
+        self.exe.chmod(0o755)
+
+    async def until(self, check):
+        import asyncio
+        for _ in range(200):
+            if check():
+                return
+            await asyncio.sleep(0.01)
+        self.fail("timed out")
+
+    async def assert_all_released(self, start, proc):
+        import asyncio
+        with self.assertRaises(asyncio.CancelledError):
+            await start
+        if proc is not None:
+            self.assertIsNotNone(proc.returncode, "rtl_power is still running")
+        self.assertFalse(self.svc.running)
+        self.assertEqual(self.svc._tasks, [])
+        self.assertEqual(asyncio.all_tasks() - {asyncio.current_task()}, set())
+        self.assertFalse(self.svc.survey_status()["running"])
+        self.registry.claim("rtl433")                    # another receiver can have the dongle now
+        self.assertEqual(self.registry.current_owner(), "rtl433")
+
+    async def test_cancel_during_the_readiness_wait(self):
+        import asyncio
+        self.fake_rtl_power("exec sleep 60\n")
+        start = asyncio.create_task(self.svc.begin_capture(mode="survey", duration_min=5))
+        await self.until(lambda: self.svc._proc is not None)
+        proc = self.svc._proc
+        self.assertEqual(self.registry.current_owner(), "lora-spectrum")
+        start.cancel()
+        await self.assert_all_released(start, proc)
+
+    async def test_a_second_cancel_does_not_cut_the_cleanup_short(self):
+        import asyncio
+        from unittest import mock
+        self.fake_rtl_power("trap '' TERM\necho invalid ready >&2\nwhile :; do sleep 0.05; done\n")
+        with mock.patch.object(self.service_mod, "_TERM_GRACE_SECS", 0.3):
+            start = asyncio.create_task(self.svc.begin_capture())
+            await self.until(lambda: self.svc._last_error)          # the trap is set
+            proc = self.svc._proc
+            start.cancel()
+            await asyncio.sleep(0.1)
+            self.assertIsNone(proc.returncode)                      # still waiting for it to exit
+            start.cancel()
+            await self.assert_all_released(start, proc)
+
+    async def test_cancel_during_the_pause_between_attempts(self):
+        import asyncio
+        from unittest import mock
+        self.fake_rtl_power("echo usb_open error >&2\nexit 1\n")
+        with mock.patch.object(self.service_mod, "_START_CHECK_SECS", 0.3), \
+                mock.patch.object(self.service_mod, "_DEVICE_SETTLE_SECS", 30):
+            start = asyncio.create_task(self.svc.begin_capture())
+            await self.until(lambda: self.svc._proc is not None)
+            await self.until(lambda: self.svc._proc is None)
+            start.cancel()
+            await self.assert_all_released(start, None)
+
+    async def test_a_start_after_a_cancelled_one_works(self):
+        import asyncio
+        self.fake_rtl_power("exec sleep 60\n")
+        start = asyncio.create_task(self.svc.begin_capture())
+        await self.until(lambda: self.svc._proc is not None)
+        start.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await start
+        await self.svc.begin_capture()
+        self.assertTrue(self.svc.running)
+        await self.svc.end_capture()
+        self.assertIsNone(self.registry.current_owner())
+
+
 if __name__ == "__main__":
     unittest.main()

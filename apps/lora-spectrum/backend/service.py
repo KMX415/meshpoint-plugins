@@ -45,6 +45,7 @@ _WATERFALL_COLUMNS = 512
 _START_RETRIES = 3
 _DEVICE_SETTLE_SECS = 0.4
 _START_CHECK_SECS = 0.6
+_TERM_GRACE_SECS = 3.0
 _SAVE_EVERY_SECS = 30.0
 _CALIBRATION_WARMUP_SWEEPS = 3
 _MAX_PENDING_PACKETS = 500
@@ -69,6 +70,20 @@ def _protocol_name(value) -> Optional[str]:
     """The concentrator's protocol for a packet as a lower-case name ("meshtastic"), or None."""
     name = getattr(value, "value", value)
     return name.lower() if isinstance(name, str) else None
+
+
+async def _finish(cleanup) -> None:
+    """Run the *cleanup* coroutine to its end, even if the calling task is cancelled again meanwhile."""
+    task = asyncio.ensure_future(cleanup)
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+        except Exception:
+            break
+    if not task.cancelled() and task.exception() is not None:
+        logger.error("lora-spectrum cleanup failed", exc_info=task.exception())
 
 
 class SpectrumService:
@@ -162,7 +177,8 @@ class SpectrumService:
     async def begin_capture(self, mode=None, duration_min=None, label=None, location=None, antenna=None,
                             notes=None, **overrides) -> None:
         """Raises ValueError for bad settings, RuntimeError if rtl_power is missing,
-        the dongle is claimed elsewhere, or the receiver will not start.
+        the dongle is claimed elsewhere, or the receiver will not start. A failed or cancelled start
+        ends rtl_power and releases the dongle before the error or the cancellation propagates.
 
         ``mode`` is ``"sweep"`` (the whole region band, hopping) or ``"calibrate"`` (one hop parked
         on the concentrator's channel, to measure the dongle's frequency error), or ``"survey"`` (a sweep
@@ -219,12 +235,18 @@ class SpectrumService:
             sdr_registry.claim(_OWNER)
             try:
                 await self._start_retrying(band, bin_hz)
-            except Exception:
-                sdr_registry.release(_OWNER)
-                self._survey = self._survey_info = None
+            except BaseException:              # including asyncio.CancelledError
+                await _finish(self._abort_start())
                 raise
             if self._survey_info and self._survey_info["requested_s"]:
                 self._survey_timer = asyncio.create_task(self._survey_countdown(self._survey_info["requested_s"]))
+
+    async def _abort_start(self) -> None:
+        self._survey = self._survey_info = None
+        try:
+            await self._end_process()
+        finally:
+            sdr_registry.release(_OWNER)
 
     async def end_capture(self) -> None:
         async with self._lock:
@@ -389,11 +411,13 @@ class SpectrumService:
                 start_new_session=True,
             )
             stderr_task = asyncio.create_task(self._read_stderr(self._proc))
+            self._tasks = [stderr_task]        # tracked from the start, so a cancelled start cleans it up
             await asyncio.sleep(_START_CHECK_SECS)
             if self._proc.returncode is None:
-                self._tasks = [asyncio.create_task(self._read_stdout(self._proc)), stderr_task]
+                self._tasks.append(asyncio.create_task(self._read_stdout(self._proc)))
                 return
             await asyncio.gather(stderr_task, return_exceptions=True)
+            self._tasks = []
             last = self._last_error or "rtl_power exited with code %s" % self._proc.returncode
             self._proc = None
             await asyncio.sleep(_DEVICE_SETTLE_SECS)
@@ -403,6 +427,13 @@ class SpectrumService:
         timer, self._survey_timer = self._survey_timer, None
         if timer is not None and timer is not asyncio.current_task():
             timer.cancel()
+        await self._end_process()
+        sdr_registry.release(_OWNER)
+        await self._finalize_survey(reason)
+        self._save_history(force=True)
+
+    async def _end_process(self) -> None:
+        """End rtl_power and wait for it and its reader tasks."""
         proc, self._proc = self._proc, None
         if proc is not None and proc.returncode is None:
             try:
@@ -410,7 +441,7 @@ class SpectrumService:
             except (ProcessLookupError, PermissionError):
                 proc.terminate()
             try:
-                await asyncio.wait_for(proc.wait(), timeout=3)
+                await asyncio.wait_for(proc.wait(), timeout=_TERM_GRACE_SECS)
             except asyncio.TimeoutError:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
@@ -421,9 +452,6 @@ class SpectrumService:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
         self._tasks = []
-        sdr_registry.release(_OWNER)
-        await self._finalize_survey(reason)
-        self._save_history(force=True)
 
     async def _read_stdout(self, proc) -> None:
         try:
