@@ -16,3 +16,28 @@
     flex-direction: column;
     gap: 12px;
 }
+
+/* Dongle panel, above the receiver tabs. */
+.rtlsdr-dongle {
+    padding: 12px 16px;
+}
+
+.rtlsdr-dongle__row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+.rtlsdr-dongle__message {
+    margin: 8px 0 0;
+}
+
+.rtlsdr-dongle__message:empty {
+    display: none;
+}
+
+.rtlsdr-dongle__message--error {
+    color: var(--color-warning, #e0a030);
+}
