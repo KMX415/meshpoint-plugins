@@ -57,28 +57,6 @@ fails or `rtl_biast` is missing (it ships in the same `rtl-sdr` package).
 Only use it with equipment that expects DC on its input. A DC-shorted antenna or a passive device that
 does not expect DC can be damaged, or can damage the dongle.
 
-## Starting Tailscale from the tab
-
-The tab shows Tailscale's state (running, stopped, logged out, or the `tailscaled` service not running)
-and, when it is not running, a **Start Tailscale** button:
-
-- **Stopped** (`tailscale down`): turns it back on with the device's existing settings.
-- **Logged out**: starts a login and shows a **Log this device in** link; open it, sign in, and the
-  tab shows Tailscale running once the device has joined.
-- **`tailscaled` not running**: the tab shows the command to start it (`sudo systemctl start tailscaled`).
-  The plugin does not start system services.
-
-The plugin talks to tailscaled's local API and only changes "running", not any other Tailscale setting.
-Meshpoint runs as the `meshpoint` user, which may read Tailscale's state but not change it until it is
-made Tailscale's operator. Run this once on the device:
-
-```
-sudo tailscale set --operator=meshpoint
-```
-
-That lets the meshpoint service bring Tailscale up or down and change its settings, so only grant it
-if dashboard administrators should have that control. Without it the button reports the command.
-
 ## Spectrum waterfall
 
 The tab shows a waterfall of everything the server is receiving: the full bandwidth set by the sample

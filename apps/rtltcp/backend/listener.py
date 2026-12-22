@@ -42,7 +42,6 @@ from src.audio import sdr_registry
 
 from . import dongle, netinfo
 from .relay import IqRelay
-from .tailscale import TailscaleClient
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +60,20 @@ _BIAS_OFF_TIMEOUT_SECS = 8.0
 _OWNER = "rtltcp"
 
 _ERROR_RE = re.compile(r"failed|error|cannot|could not|invalid|no supported|usb_|in use", re.IGNORECASE)
+
+
+async def _finish(cleanup) -> None:
+    """Run the *cleanup* coroutine to its end, even if the calling task is cancelled again meanwhile."""
+    task = asyncio.ensure_future(cleanup)
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+        except Exception:
+            break
+    if not task.cancelled() and task.exception() is not None:
+        logger.error("rtltcp cleanup failed", exc_info=task.exception())
 
 
 class RtlTcpListener:
@@ -93,7 +106,6 @@ class RtlTcpListener:
         self._internal_port = 0
         self._bias_note = ""              # outcome of the last switch-off at stop
         self._session_bias = False        # this run's dongle has a switchable bias tee
-        self.tailscale = TailscaleClient()
 
     @classmethod
     def from_config(cls, cfg: dict) -> "RtlTcpListener":
@@ -182,18 +194,24 @@ class RtlTcpListener:
             raise ValueError("Stop the server before changing who can connect")
         self.bind = bind
 
-    def set_bias_tee(self, value: bool) -> None:
-        """Antenna power at the next start. Only while stopped: rtl_tcp applies -T at startup only."""
+    def set_bias_tee(self, value: bool, info: Optional[dict] = None) -> None:
+        """Antenna power at the next start. Only while stopped: rtl_tcp applies -T at startup only.
+        *info* is a ``dongle_info()`` result the caller already has."""
         if self.running:
             raise ValueError("Stop the server before changing antenna power")
         if value:
-            info = self.dongle_info()
+            info = info or self.dongle_info()
             if not info["bias_tee_capable"]:
                 raise ValueError("Antenna power is not available: %s" % info["reason"])
         self.bias_tee = bool(value)
 
     def dongle_info(self) -> dict:
+        """Reads sysfs, so call it in a worker thread from the event loop."""
         return dongle.describe(override=self.bias_tee_override)
+
+    def host_info(self) -> dict:
+        """What the status reads from the operating system. Blocking: see ``current_status``."""
+        return {"dongle": self.dongle_info(), "tailscale_address": netinfo.tailscale_ipv4()}
 
     def set_keep_running(self, value: bool) -> None:
         """Switch keep-running on/off, effective immediately. Call from the event loop."""
@@ -224,15 +242,20 @@ class RtlTcpListener:
             "rows": relay.snapshots_since(since) if relay else [],
         }
 
-    def poll(self) -> dict:
+    async def poll(self) -> dict:
         """Called by the status endpoint; marks activity for the idle watchdog."""
         self._last_poll_at = time.monotonic()
-        return self.status()
+        return await self.current_status()
 
-    def status(self) -> dict:
+    async def current_status(self) -> dict:
+        """``status()`` with the operating-system lookups done in a worker thread, so a slow one never
+        holds up the dashboard's event loop. Routes use this."""
+        return self.status(await asyncio.to_thread(self.host_info))
+
+    def status(self, host: Optional[dict] = None) -> dict:
+        host = host or self.host_info()
         client = self._client()
         relay = self._relay if self.running else None
-        tailscale = netinfo.tailscale_ipv4()
         return {
             "running": self.running,
             "listening": bool(relay and relay.serving),
@@ -241,10 +264,9 @@ class RtlTcpListener:
             "bind_modes": list(BIND_MODES),
             "address": self._bound_address if self.running else None,
             "port": self.port,
-            "tailscale_address": tailscale,
-            "tailscale": self.tailscale.status(),
+            "tailscale_address": host["tailscale_address"],
             "bias_tee": self.bias_tee,
-            "dongle": self.dongle_info(),
+            "dongle": host["dongle"],
             "bias_tee_active": self.running and self.bias_tee and self._session_bias,
             "bias_tee_note": self._bias_note,
             "sample_rate": self.sample_rate,
@@ -274,14 +296,15 @@ class RtlTcpListener:
 
     async def start(self) -> None:
         """Raises RuntimeError if rtl_tcp is missing, Tailscale is down (tailscale mode), the dongle
-        is held by another receiver, or rtl_tcp does not start listening."""
+        is held by another receiver, or rtl_tcp does not start listening. A failed or cancelled start
+        stops rtl_tcp and releases the dongle before the error or the cancellation propagates."""
         if shutil.which("rtl_tcp") is None:
             raise RuntimeError("rtl_tcp not found on PATH (install the rtl-sdr package)")
         async with self._lock:
             if self.running:
                 return
             address = self.resolve_address(self.bind)
-            info = self.dongle_info()
+            info = await asyncio.to_thread(self.dongle_info)
             self._session_bias = info["bias_tee_capable"]
             if self.bias_tee and not self._session_bias:
                 self._bias_note = "antenna power setting ignored: %s" % info["reason"]
@@ -290,12 +313,17 @@ class RtlTcpListener:
             try:
                 await self._start_locked_retrying()
                 await self._start_relay(address)
-            except Exception:
-                await self._stop_locked_no_release()
-                if self._session_bias:
-                    await self._bias_off()
-                sdr_registry.release(_OWNER)
+            except BaseException:              # including asyncio.CancelledError
+                await _finish(self._abort_start())
                 raise
+
+    async def _abort_start(self) -> None:
+        try:
+            await self._stop_locked_no_release()
+            if self._session_bias:
+                await self._bias_off()
+        finally:
+            sdr_registry.release(_OWNER)
 
     async def stop(self) -> None:
         async with self._lock:
@@ -310,12 +338,8 @@ class RtlTcpListener:
     async def _start_relay(self, address: str) -> None:
         relay = IqRelay(self.frequency_hz, self.sample_rate, allow_bias_command=self._session_bias,
                         on_lost=self._relay_lost)
-        try:
-            await relay.start(self._internal_port, address, self.port)
-        except Exception:
-            await relay.close()
-            raise
-        self._relay = relay
+        self._relay = relay                    # before starting it, so a failed or cancelled start closes it
+        await relay.start(self._internal_port, address, self.port)
         self._bound_address = address
         self._started_at = time.time()
         self._last_poll_at = self._last_client_at = time.monotonic()

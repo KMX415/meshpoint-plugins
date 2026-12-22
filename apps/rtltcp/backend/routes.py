@@ -1,8 +1,7 @@
-"""rtl_tcp endpoints: status / iq / start / stop / keep-running / bind / bias-tee / tailscale/start.
+"""rtl_tcp endpoints: status / iq / start / stop / keep-running / bind / bias-tee.
 
 Changing who can connect (``PUT /bind``) or antenna power (``PUT /bias-tee``) is admin-only, audited,
 saved to local.yaml (``plugins.rtltcp.bind`` / ``.bias_tee``), and refused while the server runs.
-``POST /tailscale/start`` brings Tailscale up (admin-only, audited); see ``tailscale.py``.
 """
 
 from __future__ import annotations
@@ -19,7 +18,6 @@ from src.api.auth.dependencies import require_admin
 from src.api.auth.jwt_session import SessionClaims
 
 from .listener import RtlTcpListener
-from .tailscale import TailscaleError
 
 router = APIRouter(prefix="/api/rtltcp", tags=["rtltcp"])
 
@@ -44,7 +42,7 @@ def _require_listener() -> RtlTcpListener:
 
 @router.get("/status")
 async def status():
-    return _require_listener().poll()
+    return await _require_listener().poll()
 
 
 @router.get("/iq")
@@ -64,14 +62,14 @@ async def start(_claims: SessionClaims = Depends(require_admin)):
         raise HTTPException(422, str(exc))
     except RuntimeError as exc:
         raise HTTPException(503, str(exc))
-    return listener.status()
+    return await listener.current_status()
 
 
 @router.post("/stop")
 async def stop(_claims: SessionClaims = Depends(require_admin)):
     listener = _require_listener()
     await listener.stop()
-    return listener.status()
+    return await listener.current_status()
 
 
 def _persist_setting(key: str, value) -> None:
@@ -126,7 +124,7 @@ async def set_keep_running(
         except PermissionError as exc:
             raise HTTPException(403, str(exc)) from exc
     listener.set_keep_running(req.keep_running)
-    return listener.status()
+    return await listener.current_status()
 
 
 class BindRequest(BaseModel):
@@ -153,7 +151,7 @@ async def set_bind(
         except PermissionError as exc:
             raise HTTPException(403, str(exc)) from exc
     listener.set_bind(req.bind)
-    return listener.status()
+    return await listener.current_status()
 
 
 class BiasTeeRequest(BaseModel):
@@ -168,12 +166,11 @@ async def set_bias_tee(
 ):
     """Antenna power (bias tee) at the next start: DC on the antenna connector for an LNA or active antenna."""
     listener = _require_listener()
+    info = await asyncio.to_thread(listener.dongle_info) if req.bias_tee else None
     if listener.running:
         raise HTTPException(409, "Stop the server before changing antenna power")
-    if req.bias_tee:
-        info = listener.dongle_info()
-        if not info["bias_tee_capable"]:
-            raise HTTPException(422, "Antenna power is not available: %s" % info["reason"])
+    if info is not None and not info["bias_tee_capable"]:
+        raise HTTPException(422, "Antenna power is not available: %s" % info["reason"])
     with audit.timed_action(
         user=_claims.subject,
         action="config.plugin_update",
@@ -183,22 +180,5 @@ async def set_bias_tee(
             _persist_bias_tee(req.bias_tee)
         except PermissionError as exc:
             raise HTTPException(403, str(exc)) from exc
-    listener.set_bias_tee(req.bias_tee)
-    return listener.status()
-
-
-@router.post("/tailscale/start")
-async def start_tailscale(
-    _claims: SessionClaims = Depends(require_admin),
-    audit: AuditLogWriter = Depends(get_audit_writer),
-):
-    """Bring Tailscale up. The response's ``tailscale_start.auth_url``, when set, is a login link to open."""
-    listener = _require_listener()
-    with audit.timed_action(user=_claims.subject, action="rtltcp.tailscale_start", params={"plugin_id": "rtltcp"}):
-        try:
-            result = await asyncio.to_thread(listener.tailscale.start)
-        except TailscaleError as exc:
-            raise HTTPException(503, str(exc)) from exc
-    status = listener.status()
-    status["tailscale_start"] = result
-    return status
+    listener.set_bias_tee(req.bias_tee, info)
+    return await listener.current_status()

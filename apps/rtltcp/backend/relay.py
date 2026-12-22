@@ -12,7 +12,9 @@ address the user chose (this device / Tailscale / local network). It:
 - drops a client's bias-tee command on dongles without a switchable bias tee (GPIO 0 may be wired to
   something else there);
 - never lets a slow client stall the stream: past a buffer limit, data for that client is dropped
-  (counted) instead of queued, as rtl_tcp does.
+  (counted) instead of queued, as rtl_tcp does;
+- handles the stream in whole I/Q pairs only: TCP reads can end halfway through a pair, so the odd byte
+  is held for the next read. A drop, a new client or a snapshot therefore never swaps I and Q.
 
 rtl_tcp protocol: on connect the server sends a 12-byte header (b"RTL0", tuner type, gain count, all
 big-endian); the client sends commands of 1 byte code + 4 bytes big-endian value; the server streams
@@ -65,7 +67,6 @@ class IqRelay:
         self._pump_task: Optional[asyncio.Task] = None
         self._closing = False
         # waterfall sampling
-        self._pos = 0                     # stream bytes after the header, for I/Q pair alignment
         self._viewer_at = 0.0
         self._next_snap_at = 0.0
         self._hold_until = 0.0
@@ -130,16 +131,14 @@ class IqRelay:
                 for s, t, c, r, d in self._snapshots if s > seq]
 
     def _sample(self, data: bytes, now: float) -> None:
-        pos = self._pos
-        self._pos += len(data)
+        """*data* is whole I/Q pairs (see ``_pump``), so every snapshot starts on an I byte."""
         if now - self._viewer_at > VIEWER_TIMEOUT_SECS:
             self._collect = None
             return
         if self._collect is None:
             if now < self._next_snap_at or now < self._hold_until:
                 return
-            start = pos % 2                    # start on an I byte
-            self._collect = bytearray(data[start:start + SNAPSHOT_BYTES])
+            self._collect = bytearray(data[:SNAPSHOT_BYTES])
             self._collect_meta = (self.center_hz, self.sample_rate)
         else:
             self._collect += data[:SNAPSHOT_BYTES - len(self._collect)]
@@ -154,12 +153,18 @@ class IqRelay:
 
     async def _pump(self) -> None:
         reason = "rtl_tcp closed the connection"
+        odd = b""                              # an I byte whose Q byte has not arrived yet
         try:
             while True:
                 data = await self._up_reader.read(_READ_SIZE)
                 if not data:
                     break
                 self.stats["bytes_in"] += len(data)
+                data = odd + data
+                odd = data[len(data) & ~1:]
+                data = data[:len(data) & ~1]
+                if not data:
+                    continue
                 writer = self._client_writer
                 if writer is not None and not writer.is_closing():
                     if writer.transport.get_write_buffer_size() < MAX_CLIENT_BUFFER:

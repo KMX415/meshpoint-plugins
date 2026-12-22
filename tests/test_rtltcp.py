@@ -5,11 +5,8 @@ like rtl_tcp 2.0, ignores SIGTERM.
 """
 import asyncio
 import base64
-import http.server
-import json
 import os
 import socket
-import socketserver
 import stat
 import struct
 import sys
@@ -31,7 +28,7 @@ from src.api.auth.jwt_session import JwtSessionService
 from src.audio import sdr_registry
 
 from apps.rtltcp.backend import listener as lmod
-from apps.rtltcp.backend import dongle, netinfo, relay, routes, tailscale
+from apps.rtltcp.backend import dongle, netinfo, relay, routes
 from apps.rtltcp.backend.listener import RtlTcpListener
 
 # /proc/net/tcp sample: a listener on 127.0.0.1:1234 (0x04D2), one client from 192.168.1.5:50000,
@@ -426,6 +423,46 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
                 await listener.start()
         self.assertIsNone(sdr_registry.current_owner())
 
+    async def cancel_start_when(self, listener, ready, cancels=1):
+        """Start *listener*, cancel once ready() is true, and check that everything was given back."""
+        start = asyncio.create_task(listener.start())
+        self.assertTrue(await self.wait_for(ready))
+        proc = listener._proc
+        self.assertEqual(sdr_registry.current_owner(), "rtltcp")
+        for _ in range(cancels):
+            start.cancel()
+            await asyncio.sleep(0.1)
+        with self.assertRaises(asyncio.CancelledError):
+            await start
+        self.assertIsNotNone(proc.returncode, "rtl_tcp is still running")
+        self.assertFalse(listener.running)
+        self.assertIsNone(listener._relay)
+        self.assertEqual(self.biast_log.read_text().split(), ["-b", "0"])     # antenna power off here too
+        await asyncio.sleep(0)
+        self.assertEqual(asyncio.all_tasks() - {asyncio.current_task()}, set())
+        sdr_registry.claim("rtl433")                 # another receiver can have the dongle now
+        self.assertEqual(sdr_registry.current_owner(), "rtl433")
+
+    async def test_cancel_while_waiting_for_rtl_tcp_releases_everything(self):
+        for cancels in (1, 2):                       # a second cancel must not cut the cleanup short
+            with self.subTest(cancels=cancels):
+                sdr_registry._owner = None
+                self.biast_log.unlink(missing_ok=True)
+                listener = RtlTcpListener(port=self.port)
+                with mock.patch.object(netinfo, "process_tcp", return_value={"listening": False, "clients": []}), \
+                        mock.patch.object(lmod, "_TERM_GRACE_SECS", 0.3):
+                    await self.cancel_start_when(listener, lambda: listener._proc is not None, cancels)
+
+    async def test_cancel_while_the_relay_connects_releases_everything(self):
+        connecting = asyncio.Event()
+
+        async def hang(*_args, **_kw):
+            connecting.set()
+            await asyncio.sleep(30)
+        listener = RtlTcpListener(port=self.port)
+        with mock.patch.object(relay.IqRelay, "start", hang), mock.patch.object(lmod, "_TERM_GRACE_SECS", 0.3):
+            await self.cancel_start_when(listener, connecting.is_set)
+
     async def test_unexpected_exit_releases_the_dongle(self):
         listener = RtlTcpListener(port=self.port)
         await listener.start()
@@ -440,15 +477,6 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RelayUnitTests(unittest.TestCase):
-    def test_snapshots_start_on_an_i_byte_after_an_odd_chunk(self):
-        r = relay.IqRelay(100_000_000, 1_024_000, allow_bias_command=False)
-        r._sample(b"\x01", time.monotonic())          # nobody watching yet; stream position is now odd
-        r._viewer_at = time.monotonic()
-        r._sample(bytes(range(256)) * 64, time.monotonic())
-        rows = r.snapshots_since(0)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(base64.b64decode(rows[0]["iq"])[:2], bytes([1, 2]))   # absolute positions 2 and 3
-
     def test_no_sampling_without_a_viewer(self):
         r = relay.IqRelay(100_000_000, 1_024_000, allow_bias_command=False)
         r._sample(bytes(relay.SNAPSHOT_BYTES * 2), time.monotonic())
@@ -479,6 +507,149 @@ class RelayUnitTests(unittest.TestCase):
         allowed._up_writer.write.assert_called_once_with(cmd)
 
 
+class IqAlignmentTests(unittest.IsolatedAsyncioTestCase):
+    """The stream is a ramp from 0, so I bytes are even and Q bytes odd wherever it is cut."""
+
+    class Upstream:
+        """Stands in for rtl_tcp's StreamReader: returns reads of the given sizes, then end of stream."""
+
+        def __init__(self, sizes, before_read=lambda n: None):
+            self.sizes, self.before_read, self.reads, self.pos = list(sizes), before_read, 0, 0
+
+        async def read(self, _limit):
+            self.before_read(self.reads)
+            if self.reads >= len(self.sizes):
+                return b""
+            size = self.sizes[self.reads]
+            data = bytes((self.pos + k) % 256 for k in range(size))
+            self.reads += 1
+            self.pos += size
+            return data
+
+    class Client:
+        """Stands in for the outside client's StreamWriter, with a settable backlog."""
+
+        def __init__(self):
+            self.received, self.backlog = b"", 0
+            self.transport = mock.Mock(get_write_buffer_size=lambda: self.backlog)
+
+        def is_closing(self):
+            return False
+
+        def write(self, data):
+            self.received += data
+
+    def relay(self, sizes, before_read=lambda n: None):
+        r = relay.IqRelay(100_000_000, 1_024_000, allow_bias_command=False)
+        r._up_reader = self.Upstream(sizes, before_read)
+        return r
+
+    def assert_aligned(self, data):
+        self.assertTrue(data)
+        self.assertEqual(len(data) % 2, 0)
+        self.assertTrue(all(b % 2 == 0 for b in data[0::2]), "Q bytes in the I positions")
+        self.assertTrue(all(b % 2 == 1 for b in data[1::2]), "I bytes in the Q positions")
+
+    async def test_odd_sized_reads_reach_the_client_complete_and_in_order(self):
+        client = self.Client()
+        r = self.relay([1, 1, 3, 7, 2, 1, 64, 5])         # 84 bytes
+        r._client_writer = client
+        await r._pump()
+        self.assertEqual(client.received, bytes(range(84)))
+        self.assertEqual((r.stats["bytes_in"], r.stats["bytes_to_client"], r.stats["dropped_bytes"]), (84, 84, 0))
+
+    async def test_a_slow_client_loses_whole_pairs(self):
+        client = self.Client()
+        slow = {2, 3, 5}
+
+        def before_read(n):
+            client.backlog = relay.MAX_CLIENT_BUFFER if n in slow else 0
+        r = self.relay([33, 7, 101, 1, 55, 9, 31, 64, 3], before_read)
+        r._client_writer = client
+        await r._pump()
+        self.assert_aligned(client.received)
+        self.assertGreater(r.stats["dropped_bytes"], 0)
+        self.assertEqual(r.stats["dropped_bytes"] % 2, 0)
+        self.assertEqual(r.stats["bytes_to_client"] + r.stats["dropped_bytes"], r.stats["bytes_in"])
+
+    async def test_a_client_that_connects_after_an_odd_read_starts_on_an_i_byte(self):
+        for join_at in (1, 2, 3):
+            with self.subTest(join_at=join_at):
+                client = self.Client()
+
+                def before_read(n):
+                    if n == join_at:
+                        r._client_writer = client
+                r = self.relay([5, 4, 7, 6, 9, 11], before_read)
+                await r._pump()
+                self.assert_aligned(client.received)
+
+    async def test_waterfall_snapshots_start_on_an_i_byte_after_an_odd_read(self):
+        def before_read(n):
+            if n == 1:
+                r._viewer_at = time.monotonic()
+        r = self.relay([1, 5001, relay.SNAPSHOT_BYTES], before_read)
+        await r._pump()
+        rows = r.snapshots_since(0)
+        self.assertEqual(len(rows), 1)
+        data = base64.b64decode(rows[0]["iq"])
+        self.assertEqual(len(data), relay.SNAPSHOT_BYTES)
+        self.assert_aligned(data)
+
+
+class EventLoopTests(unittest.IsolatedAsyncioTestCase):
+    """Slow operating-system lookups must not hold up unrelated requests."""
+
+    def setUp(self):
+        self.listener = RtlTcpListener()
+        routes.init_routes(self.listener)
+        self.addCleanup(routes.reset_routes)
+
+    async def order_of_events(self, coro_fn, slow):
+        """Run *coro_fn* with *slow* (object, attribute, result) blocked until other work has run."""
+        order, release = [], threading.Event()
+        target, name, result = slow
+
+        def blocked(*_args, **_kw):
+            order.append("lookup starts")
+            release.wait(2)
+            order.append("lookup ends")
+            return result
+        with mock.patch.object(target, name, blocked):
+            task = asyncio.create_task(coro_fn())
+            for _ in range(200):
+                await asyncio.sleep(0.005)
+                if order:
+                    break
+            order.append("other request served")
+            release.set()
+            value = await task
+        self.assertEqual(order, ["lookup starts", "other request served", "lookup ends"])
+        return value
+
+    async def test_status_with_a_slow_dongle_lookup(self):
+        status = await self.order_of_events(routes.status, (dongle, "describe", GENERIC))
+        self.assertEqual(status["dongle"], GENERIC)
+
+    async def test_status_with_a_slow_network_lookup(self):
+        status = await self.order_of_events(routes.status, (netinfo, "tailscale_ipv4", "100.64.0.7"))
+        self.assertEqual(status["tailscale_address"], "100.64.0.7")
+
+    async def test_antenna_power_with_a_slow_dongle_lookup(self):
+        async def turn_on():
+            with self.assertRaises(routes.HTTPException) as ctx:
+                await routes.set_bias_tee(routes.BiasTeeRequest(bias_tee=True), mock.Mock(), mock.MagicMock())
+            return ctx.exception.status_code
+        self.assertEqual(await self.order_of_events(turn_on, (dongle, "describe", GENERIC)), 422)
+
+    async def test_status_never_contacts_tailscaled(self):
+        with mock.patch.object(netinfo, "tailscale_ipv4", return_value=None), \
+                mock.patch("socket.socket.connect", side_effect=AssertionError("connected to something")):
+            status = await routes.status()
+        self.assertIsNone(status["tailscale_address"])
+        self.assertNotIn("tailscale", status)
+
+
 class IdleTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_connected_client_keeps_the_server_up(self):
         listener = RtlTcpListener()
@@ -502,108 +673,6 @@ class IdleTests(unittest.IsolatedAsyncioTestCase):
                 mock.patch.object(listener, "_stop_locked", mock.AsyncMock()) as stop:
             await asyncio.wait_for(listener._idle_watchdog(), 2)
             stop.assert_awaited_once()
-
-
-class _FakeTailscaled:
-    """tailscaled's local API on a unix socket: just the calls the plugin makes."""
-
-    def __init__(self, path, state="Running", writable=True):
-        self.state, self.writable, self.auth_url, self.calls = state, writable, "", []
-        fake = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
-            def _reply(self, code, body=b"{}"):
-                self.send_response(code)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def do_GET(self):
-                fake.calls.append(("GET", self.path))
-                ips = ["100.64.0.7", "fd7a::1"] if fake.state == "Running" else []
-                self._reply(200, json.dumps({"BackendState": fake.state, "AuthURL": fake.auth_url,
-                                             "TailscaleIPs": ips}).encode())
-
-            def _write(self, method):
-                length = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(length) or b"null")
-                fake.calls.append((method, self.path, body, self.headers.get("Sec-Tailscale")))
-                if not fake.writable:
-                    return self._reply(403, b"access denied")
-                if self.path.endswith("/prefs") and body.get("WantRunning"):
-                    fake.state = "Running"
-                elif self.path.endswith("/login-interactive"):
-                    fake.auth_url = "https://login.tailscale.com/a/abc123"
-                self._reply(200)
-
-            def do_PATCH(self):
-                self._write("PATCH")
-
-            def do_POST(self):
-                self._write("POST")
-
-        self.server = socketserver.ThreadingUnixStreamServer(path, Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-    def close(self):
-        self.server.shutdown()
-        self.server.server_close()
-
-
-class TailscaleTests(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.path = os.path.join(tmp.name, "tailscaled.sock")
-        self.client = tailscale.TailscaleClient([os.path.join(tmp.name, "missing.sock"), self.path])
-
-    def fake(self, **kw):
-        fake = _FakeTailscaled(self.path, **kw)
-        self.addCleanup(fake.close)
-        return fake
-
-    def test_status_reads_state_and_ipv4(self):
-        self.fake()
-        self.assertEqual(self.client.status(), {"daemon": True, "state": "Running", "auth_url": "",
-                                                "ips": ["100.64.0.7"]})
-
-    def test_running_is_left_alone(self):
-        fake = self.fake()
-        self.assertEqual(self.client.start(), {"state": "Running", "auth_url": ""})
-        self.assertFalse([c for c in fake.calls if c[0] != "GET"])
-
-    def test_stopped_sets_want_running_and_nothing_else(self):
-        fake = self.fake(state="Stopped")
-        self.assertEqual(self.client.start()["state"], "Running")
-        writes = [c for c in fake.calls if c[0] != "GET"]
-        self.assertEqual(writes, [("PATCH", "/localapi/v0/prefs", {"WantRunningSet": True, "WantRunning": True},
-                                   "localapi")])
-
-    def test_logged_out_returns_a_login_link(self):
-        fake = self.fake(state="NeedsLogin")
-        result = self.client.start()
-        self.assertEqual(result["auth_url"], "https://login.tailscale.com/a/abc123")
-        self.assertIn(("POST", "/localapi/v0/login-interactive", None, "localapi"), fake.calls)
-
-    def test_no_permission_names_the_operator_command(self):
-        self.fake(state="Stopped", writable=False)
-        with self.assertRaises(tailscale.TailscaleError) as ctx:
-            self.client.start()
-        self.assertIn("sudo tailscale set --operator=meshpoint", str(ctx.exception))
-
-    def test_daemon_down_names_the_start_command(self):
-        self.assertEqual(self.client.status()["daemon"], False)
-        with self.assertRaises(tailscale.TailscaleError) as ctx:
-            self.client.start()
-        self.assertIn("systemctl start tailscaled", str(ctx.exception))
-
-    def test_machine_awaiting_approval_is_explained(self):
-        self.fake(state="NeedsMachineAuth")
-        with self.assertRaises(tailscale.TailscaleError):
-            self.client.start()
 
 
 class BindRouteTests(unittest.TestCase):
@@ -667,19 +736,6 @@ class BindRouteTests(unittest.TestCase):
                         self.assertEqual(client.put(url, headers=admin, json={"bias_tee": False}).status_code, 409)
                     listener._proc = None
                     self.assertTrue(listener.bias_tee)
-
-                    # starting Tailscale: admin only; errors come back as 503 with the reason
-                    url = "/api/rtltcp/tailscale/start"
-                    self.assertEqual(client.post(url, headers=viewer).status_code, 403)
-                    with mock.patch.object(listener.tailscale, "start",
-                                           return_value={"state": "NeedsLogin", "auth_url": "https://x/a"}):
-                        res = client.post(url, headers=admin)
-                    self.assertEqual(res.status_code, 200, res.text)
-                    self.assertEqual(res.json()["tailscale_start"]["auth_url"], "https://x/a")
-                    with mock.patch.object(listener.tailscale, "start",
-                                           side_effect=tailscale.TailscaleError("not allowed")):
-                        res = client.post(url, headers=admin)
-                    self.assertEqual((res.status_code, res.json()["detail"]), (503, "not allowed"))
             finally:
                 routes.reset_routes()
                 dependencies.reset_auth()

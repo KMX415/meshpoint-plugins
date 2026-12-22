@@ -16,7 +16,6 @@ RTL-SDR to receive through, served from the Meshpoint at the antenna.
 - [Connecting your SDR software](#connecting-your-sdr-software)
 - [The spectrum waterfall](#the-spectrum-waterfall)
 - [Antenna power (bias tee)](#antenna-power-bias-tee)
-- [Starting Tailscale from the tab](#starting-tailscale-from-the-tab)
 - [Unattended serving and sharing the dongle](#unattended-serving-and-sharing-the-dongle)
 - [Troubleshooting](#troubleshooting)
 - [Reference](#reference)
@@ -35,7 +34,6 @@ What you get:
 - **A live spectrum waterfall** on the tab, covering the full bandwidth your SDR program has set, with
   frequency labels that follow every retune.
 - **Antenna power (bias tee)** for an LNA or active antenna, offered only on dongles known to support it.
-- **A Start Tailscale button** for when the tailnet is down.
 - **Idle stop**, so a forgotten server releases the dongle after 10 minutes.
 
 `rtl_tcp` has no password and no encryption. Where the server listens is the only protection, so read
@@ -109,7 +107,6 @@ connected clients.
 | Keep running | Off: the server stops after 10 idle minutes. On: it serves until you press Stop |
 | Start server / Stop | Admin only. Start is greyed out while another receiver holds the dongle |
 | Dongle line | The dongle found on USB, how many, and whether antenna power is available. Hover for the reason |
-| Tailscale line | Tailscale's state, a **Start Tailscale** button when it is not running, and a login link when the device needs signing in |
 | Warning | Shown in amber while **Anyone on the local network** is selected |
 
 ### Spectrum
@@ -283,34 +280,6 @@ fails or `rtl_biast` is missing.
 On dongles without a switchable bias tee, the plugin drops a client's bias-tee command before it reaches
 the dongle.
 
-## Starting Tailscale from the tab
-
-When Tailscale is not running on the Meshpoint, the tab shows why and, where it can help, a
-**Start Tailscale** button.
-
-| Tailscale state | What the button does |
-| --- | --- |
-| Running | Nothing to do; the Tailscale address is shown in **Who can connect** |
-| Stopped (after `tailscale down`) | Turns it back on with the device's existing settings |
-| Logged out | Starts a login and shows **Log this device in to Tailscale**. Open the link, sign in, and the tab shows Tailscale running once the device joins |
-| Waiting for approval | Reports that the device must be approved in the Tailscale admin console |
-| `tailscaled` not running | No button. The tab shows the command to start it: `sudo systemctl start tailscaled`. The plugin never starts system services |
-
-The button changes only whether Tailscale is running, never any other Tailscale setting.
-
-### Permission
-
-Meshpoint runs as the `meshpoint` user, which can read Tailscale's state but not change it. Until it is
-given permission, the button reports this command instead of starting Tailscale:
-
-```
-sudo tailscale set --operator=meshpoint
-```
-
-That makes `meshpoint` Tailscale's operator, which lets the Meshpoint service, and so any dashboard
-administrator, bring Tailscale up or down and change its settings. Grant it only if you want administrators
-to have that control. Without it, start Tailscale on the device with `sudo tailscale up`.
-
 ## Unattended serving and sharing the dongle
 
 By default the server stops itself after 10 minutes with no client connected and nobody watching the tab;
@@ -341,7 +310,7 @@ unplugged, the plugin notices, releases the dongle and shows the reason in the s
 | `rtl_tcp not found on PATH` | The `rtl-sdr` package is missing | `sudo apt install rtl-sdr` on the device |
 | `busy -- the dongle is in use by …` | Another receiver holds the dongle | Stop it on its own tab |
 | `Dongle: no RTL-SDR found on USB` | Dongle unplugged, or not an RTL2832U | Replug it; check `lsusb` on the device |
-| Start fails: `Tailscale is not running on this device` | Tailscale option chosen while Tailscale is down | Use **Start Tailscale**, or `sudo tailscale up` on the device |
+| Start fails: `Tailscale is not running on this device` | Tailscale option chosen while Tailscale is down | `sudo tailscale up` on the device |
 | Start fails: `could not listen on …: Address already in use` | Something else is using the port | Stop it, or set another `port` in `local.yaml` |
 | `rtl_tcp did not start` with a USB error | Another program outside Meshpoint has the dongle, or the kernel DVB driver claimed it | `pgrep -a rtl_` on the device; blacklist `dvb_usb_rtl28xxu` |
 | SDR program: connection refused | Wrong address for your **Who can connect** choice, server stopped, or SSH tunnel not open | Check the How to connect panel; keep the `ssh -N -L` command running |
@@ -349,7 +318,6 @@ unplugged, the plugin notices, releases the dongle and shows the reason in the s
 | Audio stutters, waterfall in your program skips | Network too slow for the sample rate | Lower the sample rate; use wired Ethernet |
 | Tab waterfall says `Waiting for data...` | Server just started, or the browser lost the connection | Wait a few seconds; reload the page |
 | Server stopped by itself | Idle stop after 10 minutes, or `rtl_tcp` exited | Tick **Keep running**; read the reason in the status line |
-| Start Tailscale reports `not allowed to control Tailscale` | `meshpoint` is not Tailscale's operator | See [Permission](#permission) |
 | Antenna power option missing | Dongle not recognised as an RTL-SDR Blog model | Expected on other dongles; for a generic-string Blog V3, set `bias_tee_capable: true` |
 | `could not switch antenna power off` note | `rtl_biast` failed or is missing | Install `rtl-sdr`; unplug the dongle to be sure the power is off |
 
@@ -384,14 +352,13 @@ Setting changes are recorded in the audit log.
 
 | Route | Purpose |
 | --- | --- |
-| `GET /status` | Running state, address, tuning, dongle, Tailscale state, clients, last error |
+| `GET /status` | Running state, address, tuning, dongle, Tailscale address, clients, last error |
 | `GET /iq?since=N` | Waterfall data: I/Q snapshots newer than sequence N, each with the tuning it was taken at |
 | `POST /start` (admin) | Start the server |
 | `POST /stop` (admin) | Stop and release the dongle |
 | `PUT /bind` (admin) | `{"bind": "localhost" \| "tailscale" \| "all"}`; refused while running |
 | `PUT /bias-tee` (admin) | `{"bias_tee": true \| false}`; refused while running, or if the dongle cannot |
 | `PUT /keep-running` (admin) | `{"keep_running": true \| false}` |
-| `POST /tailscale/start` (admin) | Bring Tailscale up; may return a login link |
 
 ### Limits
 
