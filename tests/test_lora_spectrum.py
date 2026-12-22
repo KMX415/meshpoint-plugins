@@ -845,6 +845,24 @@ class CancelledStartTests(unittest.IsolatedAsyncioTestCase):
         self.registry.claim("rtl433")                    # another receiver can have the dongle now
         self.assertEqual(self.registry.current_owner(), "rtl433")
 
+    async def last_error_after(self, *lines):
+        import asyncio
+        import types
+        self.svc._last_error = ""
+        reader = asyncio.StreamReader()
+        reader.feed_data("".join(line + "\n" for line in lines).encode())
+        reader.feed_eof()
+        await self.svc._read_stderr(types.SimpleNamespace(stderr=reader))
+        return self.svc.status()["last_error"]
+
+    async def test_applied_ppm_correction_is_not_an_error(self):
+        self.assertEqual(await self.last_error_after("Tuner error set to -17 ppm."), "")
+        self.assertEqual(await self.last_error_after("Tuner error set to 5 ppm."), "")
+
+    async def test_real_failures_are_still_reported(self):
+        for line in ("WARNING: Failed to set ppm error.", "usb_claim_interface error -6"):
+            self.assertEqual(await self.last_error_after(line, "Tuner error set to -17 ppm."), line)
+
     async def test_cancel_during_the_readiness_wait(self):
         import asyncio
         self.fake_rtl_power("exec sleep 60\n")

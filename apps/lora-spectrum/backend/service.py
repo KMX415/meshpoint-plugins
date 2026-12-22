@@ -58,6 +58,7 @@ _CAL_MIN_SNR_DB = 25.0          # only strong bursts have trustworthy edges
 _CAL_MAX_OFFSET_FRACTION = 0.4  # burst centre must be within this fraction of the bandwidth
 _CAL_WIDTH_RATIO = (0.5, 1.3)   # -10 dB width / channel bandwidth
 _ERROR_RE = re.compile(r"failed|error|cannot|could not|invalid|no supported|usb_", re.IGNORECASE)
+_PPM_SET_RE = re.compile(r"^Tuner error set to -?\d+ ppm\.$")   # rtl_power confirming -p, not a failure
 
 
 def _optional_float(value) -> Optional[float]:
@@ -482,7 +483,7 @@ class SpectrumService:
                 if not raw:
                     break
                 text = raw.decode("utf-8", "replace").strip()
-                if _ERROR_RE.search(text):
+                if _ERROR_RE.search(text) and not _PPM_SET_RE.match(text):
                     self._last_error = text[:200]
         except asyncio.CancelledError:
             raise
