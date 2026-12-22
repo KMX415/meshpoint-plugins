@@ -1,13 +1,14 @@
 /*
- * Dongle panel at the top of the RTL-SDR page: which dongle is plugged in, what is using it, and Reset USB.
+ * Dongle status in the RTL-SDR page's title row: which dongle is plugged in, what is using it, and Reset USB.
  *
- * It sits above the receiver tabs because the dongle is shared by all of them. A reset can take up to a
+ * It sits outside the receiver tabs because the dongle is shared by all of them. A reset can take up to a
  * minute on a dongle that has stopped answering, so the request returns at once and the panel polls.
  */
 (function () {
     'use strict';
 
     const API = '/api/rtlsdr/dongle';
+    const SUCCESS_SHOWN_MS = 10000;
     const OWNER_LABELS = {
         radio: 'Radio', p2000: 'P2000', pagers: 'Pagers', pocsag: 'POCSAG', rtl433: 'RTL433', adsb: 'ADS-B',
         dab: 'DAB+', dab_scan: 'DAB+ scan', acars: 'ACARS', rtltcp: 'SDR Server', 'lora-spectrum': 'LoRa Spectrum',
@@ -18,18 +19,15 @@
             this._root = null;
             this._timer = null;
             this._busy = false;
+            this._error = '';
+            this._successUntil = 0;
         }
 
         mount(root) {
             this._root = root;
             root.innerHTML = `
-                <div class="panel">
-                    <div class="panel__header">Dongle</div>
-                    <div class="panel__body rtlsdr-dongle">
-                        <div class="rtlsdr-dongle__list" data-dongle-list>Checking...</div>
-                        <p class="rtlsdr-dongle__message" data-dongle-message role="status"></p>
-                    </div>
-                </div>`;
+                <div class="rtlsdr-dongle__list" data-dongle-list></div>
+                <span class="rtlsdr-dongle__message" data-dongle-message role="status"></span>`;
         }
 
         show() {
@@ -68,6 +66,7 @@
             }
             this._busy = false;
             this._error = error;
+            this._awaiting = !error;
             await this._refresh();
         }
 
@@ -103,11 +102,16 @@
                 row.append(name, button);
                 list.append(row);
             }
-            if (status.state === 'resetting') this._setMessage('Resetting. This can take up to a minute if the dongle is not answering.');
-            else if (status.state === 'checking') this._setMessage('Checking that the dongle sends samples...');
+            if (status.state === 'resetting') this._setMessage('Resetting... (up to a minute)');
+            else if (status.state === 'checking') this._setMessage('Checking...');
             else if (this._error) this._setMessage(this._error, true);
-            else if (status.last_reset) this._setMessage(status.last_reset.message, !status.last_reset.ok);
-            else this._setMessage('');
+            else if (status.last_reset && !status.last_reset.ok) this._setMessage(status.last_reset.message, true);
+            else {
+                // A failure stays until the next reset; a success only needs to be seen once.
+                if (status.last_reset && this._awaiting) this._successUntil = Date.now() + SUCCESS_SHOWN_MS;
+                this._awaiting = false;
+                this._setMessage(Date.now() < this._successUntil ? status.last_reset.message : '');
+            }
         }
     };
 })();

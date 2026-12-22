@@ -52,6 +52,19 @@ test('free dongle can be reset and the outcome is shown', async () => {
     assert.equal(t.message.classes.has('rtlsdr-dongle__message--error'), true);
 });
 
+test('success is shown after a reset, but not on a later page load', async () => {
+    const done = status({ last_reset: { ok: true, message: 'Reset done.' } });
+    const t = setup([{ status: 202, body: {} }, done]);
+    await t.panel._reset('1-1.2');
+    assert.equal(t.message.textContent, 'Reset done.');
+    t.panel._successUntil = 0;
+    t.panel._render(done.body);
+    assert.equal(t.message.textContent, '');
+    const later = setup([done]);
+    await later.panel._refresh();
+    assert.equal(later.message.textContent, '');
+});
+
 test('a running receiver or a viewer session disables the button', async () => {
     const busy = setup([status({ owner: 'rtltcp' })]);
     await busy.panel._refresh();

@@ -17,21 +17,23 @@
     gap: 12px;
 }
 
-/* Dongle panel, above the receiver tabs. */
-.rtlsdr-dongle {
-    padding: 12px 16px;
-}
-
+/* Title row: page title, then the shared dongle's status and Reset USB. */
+.rtlsdr-head,
+.rtlsdr-dongle,
 .rtlsdr-dongle__row {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    justify-content: space-between;
-    gap: 12px;
+    gap: 6px 16px;
 }
 
-.rtlsdr-dongle__message {
-    margin: 8px 0 0;
+.rtlsdr-head h2 {
+    margin: 0;
+}
+
+.rtlsdr-dongle {
+    font-size: 14px;
+    color: var(--text-secondary);
 }
 
 .rtlsdr-dongle__message:empty {

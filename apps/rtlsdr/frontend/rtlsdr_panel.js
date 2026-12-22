@@ -20,7 +20,7 @@ window.registerSidebarPage({
         // it. With multiple hooks sharing this page (auto-tabbed), this
         // only ever reaches whichever tab is currently active.
         let hookGroup = null;
-        // The dongle is shared by every tab, so its panel sits above them.
+        // The dongle is shared by every tab, so its status sits beside the title.
         const dongle = new window.RtlSdrDonglePanel();
         return {
             mount(rootEl) {
@@ -34,8 +34,10 @@ window.registerSidebarPage({
                 `;
                 rootEl.innerHTML = `
                     <div class="plugin-page">
-                        <h2>RTL-SDR</h2>
-                        <div data-rtlsdr-dongle></div>
+                        <div class="rtlsdr-head">
+                            <h2>RTL-SDR</h2>
+                            <div class="rtlsdr-dongle" data-rtlsdr-dongle></div>
+                        </div>
                         ${hasHooks ? '<div class="rtlsdr-hooks" data-rtlsdr-hooks></div>' : emptyState}
                     </div>
                 `;
