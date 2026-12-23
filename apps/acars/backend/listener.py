@@ -22,15 +22,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import re
 import shutil
-import signal
 import time
 from collections import deque
 from typing import Optional
 
 from src.audio import sdr_registry
+
+from apps.rtlsdr.backend import lifecycle
 
 logger = logging.getLogger(__name__)
 
@@ -198,34 +198,34 @@ class AcarsListener:
         await self._start_locked()
 
     async def _stop_locked(self) -> None:
-        await self._stop_locked_no_release()
-        sdr_registry.release(_OWNER)
+        proc = self._begin_teardown()
+        await lifecycle.run_to_completion(self._finish_teardown(proc, release=True))
 
     async def _stop_locked_no_release(self) -> None:
         """Tear down the process without releasing the registry claim --
         used mid-retry, where we're about to start again and must not let
         another listener steal the dongle in between attempts."""
+        proc = self._begin_teardown()
+        await lifecycle.run_to_completion(self._finish_teardown(proc, release=False))
+
+    def _begin_teardown(self) -> Optional[asyncio.subprocess.Process]:
+        """Detach the process handle and stop the background tasks, in the caller's own task so an
+        idle watchdog that stops itself is not cancelled mid-stop. Returns the process to reap."""
         proc, self._proc = self._proc, None
-        current = asyncio.current_task()
-        for attr in ("_reader_task", "_stderr_task", "_idle_task"):
-            task = getattr(self, attr)
-            setattr(self, attr, None)
-            if task is not None and task is not current:
-                task.cancel()
-        if proc is not None and proc.returncode is None:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except asyncio.TimeoutError:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-                await proc.wait()
+        lifecycle.cancel_tasks(self._reader_task, self._stderr_task, self._idle_task)
+        self._reader_task = self._stderr_task = self._idle_task = None
+        return proc
+
+    async def _finish_teardown(self, proc, *, release: bool) -> None:
+        """Reap the process, then release the dongle when asked. The callers wrap this in
+        run_to_completion so a cancelled stop still kills the process and frees the dongle before
+        the cancellation surfaces -- never leaving a live process with the dongle freed."""
+        was_running = proc is not None and proc.returncode is None
+        await lifecycle.terminate_process_group(proc, label=_OWNER)
+        if was_running:
             logger.info("ACARS listener stopped")
+        if release:
+            sdr_registry.release(_OWNER)
 
     # â”€â”€ background tasks â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
