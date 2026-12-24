@@ -10,8 +10,8 @@ from pydantic import BaseModel, Field
 
 from src.api.audit import AuditLogWriter
 from src.api.audit.dependencies import get_audit_writer
-from src.api.auth.dependencies import require_admin
-from src.api.auth.jwt_session import SessionClaims
+from src.api.auth.dependencies import optional_auth, require_admin
+from src.api.auth.jwt_session import ROLE_ADMIN, SessionClaims
 
 from .dongle import DongleManager
 
@@ -36,8 +36,13 @@ class ResetRequest(BaseModel):
 
 
 @router.get("/dongle")
-async def dongle_status():
-    return await asyncio.to_thread(_require_manager().status)
+async def dongle_status(claims: Optional[SessionClaims] = Depends(optional_auth)):
+    """USB identifiers (port path and serial) are for administrators only; everyone else sees just the
+    dongle's name, what is using it, and the last reset's outcome."""
+    status = await asyncio.to_thread(_require_manager().status)
+    if claims is None or claims.role != ROLE_ADMIN:
+        status = {**status, "dongles": [{"name": d["name"]} for d in status["dongles"]]}
+    return status
 
 
 @router.post("/dongle/reset", status_code=202)

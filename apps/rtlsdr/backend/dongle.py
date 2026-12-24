@@ -81,8 +81,18 @@ def find_dongles(root: str = SYSFS_USB) -> list:
             continue
         name = " ".join(x for x in (_read(root, port, "manufacturer"), _read(root, port, "product")) if x)
         found.append({"id": port, "name": name or usb_id, "serial": _read(root, port, "serial"),
-                      "node": "%s/%03d/%03d" % (DEV_USB, int(bus), int(dev))})
+                      "usb_id": usb_id, "node": "%s/%03d/%03d" % (DEV_USB, int(bus), int(dev))})
     return found
+
+
+def _same_device(a: dict, b: dict) -> bool:
+    """Best effort: whether *a* and *b* look like the same physical dongle, not a swap on the same port.
+    Serial numbers are not always present (and many share "00000001"), so a match is only ruled out when a
+    field that both carry disagrees."""
+    for key in ("usb_id", "serial"):
+        if a.get(key) and b.get(key) and a[key] != b[key]:
+            return False
+    return True
 
 
 def usb_reset(node: str) -> None:
@@ -104,8 +114,16 @@ def usb_reset(node: str) -> None:
                 raise DongleError("Another program or the kernel's DVB-T driver is using the dongle. "
                                   "Stop it first.") from None
             raise
-        fcntl.ioctl(fd, USBDEVFS_RELEASEINTERFACE, interface)
-        fcntl.ioctl(fd, USBDEVFS_RESET, 0)
+        # Hold the interface claimed across the reset, so nothing else can grab the device in the gap
+        # between claiming and resetting. The reset re-enumerates it, after which the release can fail
+        # with ENODEV/ENOENT -- that is expected and harmless.
+        try:
+            fcntl.ioctl(fd, USBDEVFS_RESET, 0)
+        finally:
+            try:
+                fcntl.ioctl(fd, USBDEVFS_RELEASEINTERFACE, interface)
+            except OSError:
+                pass
     except OSError as exc:
         raise DongleError("The dongle did not answer the reset (%s). %s" % (exc.strerror, REPLUG)) from None
     finally:
@@ -118,6 +136,7 @@ class DongleManager:
     def __init__(self) -> None:
         self._thread: Optional[threading.Thread] = None
         self._proc: Optional[subprocess.Popen] = None
+        self._proc_lock = threading.Lock()
         self._stopping = False
         self._state = "idle"
         self._result: Optional[dict] = None
@@ -126,8 +145,11 @@ class DongleManager:
         """Nothing to start: the dongle is only touched on request."""
 
     async def stop(self) -> None:
-        self._stopping = True
-        proc = self._proc
+        # Take the lock so this races cleanly with ``_check_samples``: either we see its process and
+        # kill it, or it sees ``_stopping`` and never launches one after we have returned.
+        with self._proc_lock:
+            self._stopping = True
+            proc = self._proc
         if proc is not None and proc.poll() is None:
             proc.kill()
 
@@ -157,7 +179,7 @@ class DongleManager:
         ok, message = False, "The reset failed unexpectedly. See the Meshpoint log."
         try:
             usb_reset(dongle["node"])
-            self._wait_until_back(dongle["id"])
+            self._wait_until_back(dongle)
             self._state = "checking"
             ok, message = self._check_samples()
         except DongleError as exc:
@@ -170,11 +192,19 @@ class DongleManager:
             self._state = "idle"
             sdr_registry.release(OWNER)
 
-    def _wait_until_back(self, dongle_id: str) -> None:
-        """The kernel may re-enumerate the dongle under a new device number, but on the same port."""
+    def _wait_until_back(self, original: dict) -> None:
+        """The kernel may re-enumerate the dongle under a new device number, but on the same port. Guard
+        against a different dongle being plugged into that port meanwhile: a swap must not be mistaken for
+        the original recovering."""
         end = time.monotonic() + RETURN_WAIT_S
         time.sleep(0.5)
-        while not any(d["id"] == dongle_id and os.path.exists(d["node"]) for d in find_dongles()):
+        while True:
+            back = next((d for d in find_dongles() if d["id"] == original["id"] and os.path.exists(d["node"])), None)
+            if back is not None:
+                if not _same_device(original, back):
+                    raise DongleError("A different dongle is now on that USB port; the one that was reset "
+                                      "may have been unplugged. " + REPLUG)
+                return
             if time.monotonic() >= end:
                 raise DongleError("The dongle did not come back after the reset. " + REPLUG)
             time.sleep(0.25)
@@ -186,16 +216,21 @@ class DongleManager:
         exe = shutil.which("rtl_sdr")
         if exe is None:
             return True, "Reset done. Not tested, because rtl_sdr is not installed."
-        self._proc = subprocess.Popen(
-            [exe, "-f", "100000000", "-s", str(CHECK_RATE), "-n", str(CHECK_SAMPLES), "-"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with self._proc_lock:
+            if self._stopping:
+                # A shutdown arrived before we launched: do not start a process that would outlive stop().
+                return False, "Reset done. Not tested, because Meshpoint is shutting down."
+            proc = self._proc = subprocess.Popen(
+                [exe, "-f", "100000000", "-s", str(CHECK_RATE), "-n", str(CHECK_SAMPLES), "-"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            out, err = self._proc.communicate(timeout=CHECK_TIMEOUT_S)
+            out, err = proc.communicate(timeout=CHECK_TIMEOUT_S)
         except subprocess.TimeoutExpired:
-            self._proc.kill()
-            out, err = self._proc.communicate()    # the dongle stays reserved until rtl_sdr has let go of it
+            proc.kill()
+            out, err = proc.communicate()          # the dongle stays reserved until rtl_sdr has let go of it
         finally:
-            self._proc = None
+            with self._proc_lock:
+                self._proc = None
         if len(out) >= CHECK_SAMPLES * 2:
             return True, "Reset done. The dongle is sending samples."
         if re.search(rb"usb_claim_interface error -6", err):

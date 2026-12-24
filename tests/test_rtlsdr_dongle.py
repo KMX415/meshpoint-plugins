@@ -79,7 +79,7 @@ class ResetTests(DongleTestCase):
         self.assertTrue(result["ok"], result)
         self.assertIn("sending samples", result["message"])
         self.assertEqual([c.args[1] for c in self.ioctl.call_args_list],
-                         [dongle.USBDEVFS_CLAIMINTERFACE, dongle.USBDEVFS_RELEASEINTERFACE, dongle.USBDEVFS_RESET])
+                         [dongle.USBDEVFS_CLAIMINTERFACE, dongle.USBDEVFS_RESET, dongle.USBDEVFS_RELEASEINTERFACE])
 
     def test_dongle_that_opens_but_stays_silent_is_a_failure(self):
         self.plug()
@@ -107,6 +107,28 @@ class ResetTests(DongleTestCase):
             self.plug(devnum=9) if request == dongle.USBDEVFS_RESET else 0) and 0
         self.assertTrue(self.reset()["ok"])
 
+    def test_a_different_dongle_on_the_same_port_is_not_mistaken_for_recovery(self):
+        self.plug(usb_id="0bda:2838", devnum=4)
+        self.rtl_sdr("/usr/bin/head -c 2048000 /dev/zero\n")
+
+        def swap(fd, request, arg):
+            if request == dongle.USBDEVFS_RESET:          # a different model reappears on the same port
+                self.plug(usb_id="1d19:1101", devnum=9)
+            return 0
+        self.ioctl.side_effect = swap
+        result = self.reset()
+        self.assertFalse(result["ok"])
+        self.assertIn("different dongle", result["message"])
+
+    def test_check_does_not_start_after_shutdown(self):
+        self.plug()
+        self.rtl_sdr("/usr/bin/head -c 2048000 /dev/zero\n")
+        self.manager._stopping = True                     # a stop arrived before the sample check
+        ok, message = self.manager._check_samples()
+        self.assertFalse(ok)
+        self.assertIn("shutting down", message)
+        self.assertIsNone(self.manager._proc)
+
     def test_dongle_used_outside_meshpoint_is_not_reset(self):
         self.plug()
         self.ioctl.side_effect = OSError(errno.EBUSY, "Device or resource busy")
@@ -117,7 +139,8 @@ class ResetTests(DongleTestCase):
 
     def test_errors_are_explained_and_release_the_dongle(self):
         self.plug()
-        self.ioctl.side_effect = [0, 0, OSError(errno.ENODEV, "No such device")]
+        # claim ok, reset fails; the release in the finally still runs (and is allowed to fail)
+        self.ioctl.side_effect = [0, OSError(errno.ENODEV, "No such device"), 0]
         self.assertIn("did not answer", self.reset()["message"])
         with mock.patch.object(dongle.os, "open", side_effect=PermissionError()):
             self.assertIn("udev", self.reset()["message"])
@@ -170,7 +193,7 @@ class RouteTests(DongleTestCase):
         from fastapi import FastAPI, HTTPException
         from fastapi.testclient import TestClient
         from src.api.audit.dependencies import get_audit_writer
-        from src.api.auth.dependencies import require_admin
+        from src.api.auth.dependencies import optional_auth, require_admin
 
         routes = importlib.import_module("apps.rtlsdr.backend.routes")
         routes.init_routes(self.manager)
@@ -179,11 +202,15 @@ class RouteTests(DongleTestCase):
         def admin():
             if role != "admin":
                 raise HTTPException(403)
-            return SimpleNamespace(subject="tester")
+            return SimpleNamespace(subject="tester", role="admin")
+
+        def present():
+            return SimpleNamespace(subject="tester", role=role) if role else None
 
         app = FastAPI()
         app.include_router(routes.router)
         app.dependency_overrides[require_admin] = admin
+        app.dependency_overrides[optional_auth] = present
         app.dependency_overrides[get_audit_writer] = lambda: mock.MagicMock()
         return TestClient(app)
 
@@ -196,6 +223,14 @@ class RouteTests(DongleTestCase):
         self.assertEqual(client.post("/api/rtlsdr/dongle/reset", json={"dongle": "1-1.2"}).status_code, 202)
         self.manager._thread.join(5)
         self.assertTrue(client.get("/api/rtlsdr/dongle").json()["last_reset"]["ok"])
+
+    def test_identifiers_are_admin_only(self):
+        self.plug()
+        admin = self.client().get("/api/rtlsdr/dongle").json()["dongles"]
+        self.assertEqual(admin, [{"id": "1-1.2", "name": "RTLSDRBlog Blog V4", "serial": "00000001"}])
+        for role in ("viewer", None):
+            dongles = self.client(role).get("/api/rtlsdr/dongle").json()["dongles"]
+            self.assertEqual(dongles, [{"name": "RTLSDRBlog Blog V4"}])   # no port path, no serial
 
     def test_refusals(self):
         self.plug()
