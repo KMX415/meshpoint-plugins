@@ -21,15 +21,15 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import re
 import shlex
 import shutil
-import signal
 import time
 from typing import Optional
 
 from src.audio import sdr_registry
+
+from apps.rtlsdr.backend import lifecycle
 
 logger = logging.getLogger(__name__)
 
@@ -355,26 +355,24 @@ class RtlListener:
         self.rds_rt = ""
         self.rds_pty = ""
         self.rds_bler = -1.0
+        proc = self._begin_teardown()
+        await lifecycle.run_to_completion(self._finish_teardown(proc))
+
+    def _begin_teardown(self) -> Optional[asyncio.subprocess.Process]:
+        """Detach the process handle and stop the background tasks, in the caller's own task so an
+        idle watchdog that stops itself is not cancelled mid-stop. Returns the process to reap."""
         proc, self._proc = self._proc, None
-        current = asyncio.current_task()
-        for attr in ("_reader_task", "_stderr_task", "_idle_task", "_rds_task"):
-            task = getattr(self, attr)
-            setattr(self, attr, None)
-            if task is not None and task is not current:
-                task.cancel()
-        if proc is not None and proc.returncode is None:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except (ProcessLookupError, PermissionError):
-                pass
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except asyncio.TimeoutError:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except (ProcessLookupError, PermissionError):
-                    pass
-                await proc.wait()
+        lifecycle.cancel_tasks(self._reader_task, self._stderr_task, self._idle_task, self._rds_task)
+        self._reader_task = self._stderr_task = self._idle_task = self._rds_task = None
+        return proc
+
+    async def _finish_teardown(self, proc) -> None:
+        """Reap the pipeline, then release the dongle. Wrapped in run_to_completion by _stop_locked so
+        a cancelled stop still kills the pipeline and frees the dongle before the cancellation surfaces
+        -- never leaving a live pipeline with the dongle freed."""
+        was_running = proc is not None and proc.returncode is None
+        await lifecycle.terminate_process_group(proc, label=_SDR_OWNER)
+        if was_running:
             logger.info("RTL listener stopped")
         sdr_registry.release(_SDR_OWNER)
 

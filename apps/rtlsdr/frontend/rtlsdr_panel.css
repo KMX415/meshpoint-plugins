@@ -16,3 +16,50 @@
     flex-direction: column;
     gap: 12px;
 }
+
+/* Title row: page title, the shared dongle's status, and Reset USB at the right edge. */
+.rtlsdr-head,
+.rtlsdr-dongle,
+.rtlsdr-dongle__row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 16px;
+}
+
+.rtlsdr-head h2 {
+    margin: 0;
+}
+
+.rtlsdr-dongle {
+    flex: 1 1 280px;
+    font-size: 14px;
+    color: var(--text-secondary);
+}
+
+/* With one dongle, its name, the message and the button share a single line. */
+.rtlsdr-dongle__list,
+.rtlsdr-dongle__row:only-child {
+    display: contents;
+}
+
+.rtlsdr-dongle__row {
+    flex-basis: 100%;
+}
+
+.rtlsdr-dongle__row .terminal-button {
+    order: 1;
+    margin-left: auto;
+}
+
+.rtlsdr-dongle__message {
+    flex: 1 1 180px;
+}
+
+.rtlsdr-dongle__message:empty {
+    display: none;
+}
+
+.rtlsdr-dongle__message--error {
+    color: var(--color-warning, #e0a030);
+}

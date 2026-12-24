@@ -187,10 +187,12 @@
       "id": "rtlsdr",
       "kind": "app",
       "path": "apps/rtlsdr",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "meshpoint_api": 1,
       "provides": [
-        "sidebar"
+        "sidebar",
+        "service",
+        "routes"
       ],
       "description": "The RTL-SDR host page -- every RTL-SDR plugin (Radio, DAB+, P2000, Pagers, POCSAG, RTL433, ADS-B, ACARS) hooks its own tab into this page via the 'hook' seam instead of owning a page of its own.",
       "author": "Einstein PD2EMC",
