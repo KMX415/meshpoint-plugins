@@ -187,7 +187,7 @@
       "id": "rtlsdr",
       "kind": "app",
       "path": "apps/rtlsdr",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "meshpoint_api": 1,
       "provides": [
         "sidebar",
