@@ -55,6 +55,8 @@ class IqRelay:
         self.center_hz = int(center_hz)
         self.sample_rate = int(sample_rate)
         self.allow_bias_command = allow_bias_command
+        self.client_bias_on: Optional[bool] = None   # last antenna-power state a client asked for, if any
+        self.session = time.monotonic_ns()           # identifies this run's waterfall sequence
         self._on_lost = on_lost
         self.header = b""
         self.client: Optional[dict] = None          # {"address", "since"} of the connected outside client
@@ -187,10 +189,13 @@ class IqRelay:
     def handle_command(self, cmd: bytes) -> bool:
         """Apply one client command; returns False if it was blocked (not forwarded)."""
         code, value = struct.unpack(">BI", cmd)
-        if code == CMD_SET_BIAS_TEE and not self.allow_bias_command:
-            self.stats["blocked_bias_commands"] += 1
-            logger.warning("rtltcp: blocked a client's bias-tee command (this dongle has no switchable bias tee)")
-            return False
+        if code == CMD_SET_BIAS_TEE:
+            if not self.allow_bias_command:
+                self.stats["blocked_bias_commands"] += 1
+                logger.warning("rtltcp: blocked a client's bias-tee command "
+                               "(antenna power is not enabled for this dongle)")
+                return False
+            self.client_bias_on = value != 0
         if code == CMD_SET_FREQ and value != self.center_hz:
             self.center_hz = value
             self._retuned()

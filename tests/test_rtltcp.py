@@ -342,7 +342,8 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
             writer.close()
         finally:
             await listener.stop()
-        self.assertEqual(listener.iq(0), {"running": False, "center_hz": None, "sample_rate": None, "rows": []})
+        self.assertEqual(listener.iq(0),
+                         {"running": False, "session": None, "center_hz": None, "sample_rate": None, "rows": []})
 
     async def test_generic_dongle_blocks_a_client_bias_tee_command(self):
         listener = RtlTcpListener(port=self.port)
@@ -475,8 +476,108 @@ class EndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(listener.running)
         self.assertIn("exited", listener.status()["last_error"])
 
+    async def test_cancel_during_stop_still_kills_rtl_tcp_and_releases(self):
+        """A stop interrupted part way must finish: no orphaned rtl_tcp, no released dongle behind one."""
+        listener = RtlTcpListener(port=self.port)
+        await listener.start()
+        proc = listener._proc
+        with mock.patch.object(lmod, "_TERM_GRACE_SECS", 0.3):
+            stop = asyncio.create_task(listener.stop())
+            await asyncio.sleep(0)
+            for _ in range(2):                           # repeated cancels must not cut cleanup short
+                stop.cancel()
+                await asyncio.sleep(0.05)
+            await stop                                   # stop runs to completion despite the cancels
+        self.assertIsNotNone(proc.returncode, "rtl_tcp is still running")
+        self.assertFalse(listener.running)
+        self.assertIsNone(sdr_registry.current_owner())
+
+    async def test_who_can_connect_and_antenna_power_are_frozen_during_startup(self):
+        """Exposure must not change mid-start: the relay would bind one address while status reports another."""
+        started = asyncio.Event()
+
+        async def hang():
+            started.set()
+            await asyncio.sleep(30)
+        listener = RtlTcpListener(port=self.port)
+        with mock.patch.object(listener, "_start_locked_retrying", hang):
+            start = asyncio.create_task(listener.start())
+            self.assertTrue(await self.wait_for(started.is_set))
+            self.assertFalse(listener.running)           # the process is not up yet
+            self.assertTrue(listener.busy)               # but a start is in progress
+            with self.assertRaises(ValueError):
+                listener.set_bind("all")
+            with self.assertRaises(ValueError):
+                listener.set_bias_tee(True)
+            self.assertEqual(listener.bind, "localhost")
+            start.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await start
+        self.assertIsNone(sdr_registry.current_owner())
+
+    async def test_capable_dongle_blocks_a_client_bias_command_until_the_admin_enables_it(self):
+        """A dongle that can switch antenna power, but with it left off here, still refuses a client's command."""
+        listener = RtlTcpListener(port=self.port)            # BLOG_V4 (capable), bias_tee default off
+        await listener.start()
+        try:
+            self.assertFalse(listener.status()["bias_tee_allowed"])
+            reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+            await reader.readexactly(12)
+            writer.write(struct.pack(">BI", relay.CMD_SET_BIAS_TEE, 1))
+            writer.write(struct.pack(">BI", relay.CMD_SET_FREQ, 100_000_000))
+            await writer.drain()
+            self.assertTrue(await self.wait_for(lambda: self.logged_commands()))
+            self.assertEqual(self.logged_commands(), ["01" + format(100_000_000, "08x")])   # only the retune
+            self.assertEqual(listener.status()["relay"]["blocked_bias_commands"], 1)
+            self.assertIsNone(listener.status()["bias_tee_client_request"])
+            writer.close()
+        finally:
+            await listener.stop()
+
+    async def test_client_bias_command_is_forwarded_and_tracked_once_the_admin_enables_it(self):
+        listener = RtlTcpListener(port=self.port, bias_tee=True)   # admin turned antenna power on
+        await listener.start()
+        try:
+            self.assertTrue(listener.status()["bias_tee_allowed"])
+            reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+            await reader.readexactly(12)
+            writer.write(struct.pack(">BI", relay.CMD_SET_BIAS_TEE, 1))
+            await writer.drain()
+            self.assertTrue(await self.wait_for(
+                lambda: listener.status()["bias_tee_client_request"] is True))
+            self.assertEqual(self.logged_commands(), ["0e" + format(1, "08x")])
+            writer.close()
+        finally:
+            await listener.stop()
+
+    async def test_a_restart_starts_a_new_waterfall_session(self):
+        listener = RtlTcpListener(port=self.port)
+        await listener.start()
+        first = listener.iq(0)["session"]
+        self.assertIsNotNone(first)
+        await listener.stop()
+        await listener.start()
+        try:
+            self.assertNotEqual(listener.iq(0)["session"], first)
+        finally:
+            await listener.stop()
+
 
 class RelayUnitTests(unittest.TestCase):
+    def test_each_relay_has_its_own_waterfall_session(self):
+        a = relay.IqRelay(1, 1_024_000, allow_bias_command=False)
+        b = relay.IqRelay(1, 1_024_000, allow_bias_command=False)
+        self.assertNotEqual(a.session, b.session)
+
+    def test_an_allowed_bias_command_is_recorded(self):
+        r = relay.IqRelay(1, 1_024_000, allow_bias_command=True)
+        r._up_writer = mock.Mock()
+        self.assertIsNone(r.client_bias_on)
+        self.assertTrue(r.handle_command(struct.pack(">BI", relay.CMD_SET_BIAS_TEE, 1)))
+        self.assertTrue(r.client_bias_on)
+        self.assertTrue(r.handle_command(struct.pack(">BI", relay.CMD_SET_BIAS_TEE, 0)))
+        self.assertFalse(r.client_bias_on)
+
     def test_no_sampling_without_a_viewer(self):
         r = relay.IqRelay(100_000_000, 1_024_000, allow_bias_command=False)
         r._sample(bytes(relay.SNAPSHOT_BYTES * 2), time.monotonic())
@@ -711,6 +812,13 @@ class BindRouteTests(unittest.TestCase):
                     self.assertEqual(listener.bind, "tailscale")
                     self.assertEqual(yaml.safe_load(path.read_text()), initial)
                     listener._proc = None
+
+                    # also refused mid start/stop, before the process is up (exposure must stay frozen)
+                    listener._transitioning = True
+                    self.assertEqual(client.put("/api/rtltcp/bind", headers=admin, json={"bind": "all"}).status_code, 409)
+                    self.assertEqual(client.put("/api/rtltcp/bias-tee", headers=admin, json={"bias_tee": True}).status_code, 409)
+                    listener._transitioning = False
+                    self.assertEqual(listener.bind, "tailscale")
 
                     self.assertEqual(client.post("/api/rtltcp/start", headers=viewer).status_code, 403)
                     self.assertEqual(client.post("/api/rtltcp/stop").status_code, 401)

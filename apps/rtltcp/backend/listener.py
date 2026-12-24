@@ -97,6 +97,7 @@ class RtlTcpListener:
         self._exit_task: Optional[asyncio.Task] = None
         self._idle_task: Optional[asyncio.Task] = None
         self._lock = asyncio.Lock()
+        self._transitioning = False       # a start or stop is in progress: exposure must not change
         self._last_error = ""
         self._last_poll_at = 0.0
         self._last_client_at = 0.0
@@ -175,6 +176,12 @@ class RtlTcpListener:
     def running(self) -> bool:
         return self._proc is not None and self._proc.returncode is None
 
+    @property
+    def busy(self) -> bool:
+        """Running, or a start/stop is under way. While busy, who-can-connect and antenna power are
+        frozen: a change then could take effect against a different bound address than it reports."""
+        return self.running or self._transitioning
+
     @staticmethod
     def resolve_address(bind: str) -> str:
         """The address rtl_tcp should listen on for *bind*. Raises RuntimeError if Tailscale is not up."""
@@ -188,16 +195,17 @@ class RtlTcpListener:
         return address
 
     def set_bind(self, bind: str) -> None:
-        """Change who can connect. Only while stopped, so a running server never changes exposure."""
+        """Change who can connect. Only while fully stopped (not mid start/stop), so a running server,
+        or one starting up, never has its exposure changed out from under the address it bound."""
         bind = self.validate_bind(bind)
-        if self.running:
+        if self.busy:
             raise ValueError("Stop the server before changing who can connect")
         self.bind = bind
 
     def set_bias_tee(self, value: bool, info: Optional[dict] = None) -> None:
         """Antenna power at the next start. Only while stopped: rtl_tcp applies -T at startup only.
         *info* is a ``dongle_info()`` result the caller already has."""
-        if self.running:
+        if self.busy:
             raise ValueError("Stop the server before changing antenna power")
         if value:
             info = info or self.dongle_info()
@@ -237,7 +245,8 @@ class RtlTcpListener:
         relay = self._relay if self.running else None
         return {
             "running": relay is not None,
-            "center_hz": relay.center_hz if relay else None,
+            "session": relay.session if relay else None,   # changes on every (re)start; the viewer
+            "center_hz": relay.center_hz if relay else None,  # resets its sequence when this changes
             "sample_rate": relay.sample_rate if relay else None,
             "rows": relay.snapshots_since(since) if relay else [],
         }
@@ -265,9 +274,11 @@ class RtlTcpListener:
             "address": self._bound_address if self.running else None,
             "port": self.port,
             "tailscale_address": host["tailscale_address"],
-            "bias_tee": self.bias_tee,
+            "bias_tee": self.bias_tee,                      # the configured (admin) setting
             "dongle": host["dongle"],
             "bias_tee_active": self.running and self.bias_tee and self._session_bias,
+            "bias_tee_allowed": bool(relay and relay.allow_bias_command),
+            "bias_tee_client_request": relay.client_bias_on if relay else None,
             "bias_tee_note": self._bias_note,
             "sample_rate": self.sample_rate,
             "gain_db": self.gain_db,
@@ -303,19 +314,25 @@ class RtlTcpListener:
         async with self._lock:
             if self.running:
                 return
-            address = self.resolve_address(self.bind)
-            info = await asyncio.to_thread(self.dongle_info)
-            self._session_bias = info["bias_tee_capable"]
-            if self.bias_tee and not self._session_bias:
-                self._bias_note = "antenna power setting ignored: %s" % info["reason"]
-                logger.warning("rtltcp: %s", self._bias_note)
-            sdr_registry.claim(_OWNER)
+            # Freeze exposure for the whole start: self.bind / self.bias_tee are read here and must not
+            # change while we await, or the relay would bind one address while status reports another.
+            self._transitioning = True
             try:
-                await self._start_locked_retrying()
-                await self._start_relay(address)
-            except BaseException:              # including asyncio.CancelledError
-                await _finish(self._abort_start())
-                raise
+                address = self.resolve_address(self.bind)
+                info = await asyncio.to_thread(self.dongle_info)
+                self._session_bias = info["bias_tee_capable"]
+                if self.bias_tee and not self._session_bias:
+                    self._bias_note = "antenna power setting ignored: %s" % info["reason"]
+                    logger.warning("rtltcp: %s", self._bias_note)
+                sdr_registry.claim(_OWNER)
+                try:
+                    await self._start_locked_retrying()
+                    await self._start_relay(address)
+                except BaseException:              # including asyncio.CancelledError
+                    await _finish(self._abort_start())
+                    raise
+            finally:
+                self._transitioning = False
 
     async def _abort_start(self) -> None:
         try:
@@ -327,7 +344,13 @@ class RtlTcpListener:
 
     async def stop(self) -> None:
         async with self._lock:
-            await self._stop_locked()
+            self._transitioning = True
+            try:
+                # Run to the end even if this task is cancelled again: a half-done stop could leave
+                # rtl_tcp alive while a later stop releases the dongle reservation out from under it.
+                await _finish(self._stop_locked())
+            finally:
+                self._transitioning = False
 
     @staticmethod
     def _free_port() -> int:
@@ -336,7 +359,10 @@ class RtlTcpListener:
             return sock.getsockname()[1]
 
     async def _start_relay(self, address: str) -> None:
-        relay = IqRelay(self.frequency_hz, self.sample_rate, allow_bias_command=self._session_bias,
+        # A remote client may switch antenna power only when the dongle can and the admin has turned it
+        # on here. On a capable dongle left disabled, the client's bias-tee command is dropped.
+        relay = IqRelay(self.frequency_hz, self.sample_rate,
+                        allow_bias_command=self._session_bias and self.bias_tee,
                         on_lost=self._relay_lost)
         self._relay = relay                    # before starting it, so a failed or cancelled start closes it
         await relay.start(self._internal_port, address, self.port)
@@ -392,7 +418,9 @@ class RtlTcpListener:
                 return
             reason = self._last_error or ("process exited" if not self.running else "not listening")
             logger.warning("rtltcp start attempt %d/%d failed (%s)", attempt, _START_RETRIES, reason)
-            await self._stop_locked_no_release()
+            # Finish tearing down this attempt even if the start is cancelled now, so a cancelled
+            # retry cannot orphan the rtl_tcp process it just launched.
+            await _finish(self._stop_locked_no_release())
             self._last_error = reason
             if attempt < _START_RETRIES:
                 await asyncio.sleep(_DEVICE_SETTLE_SECS)

@@ -139,7 +139,7 @@ async def set_bind(
 ):
     """Choose who can connect: this device only, the Tailscale network, or the whole local network."""
     listener = _require_listener()
-    if listener.running:
+    if listener.busy:
         raise HTTPException(409, "Stop the server before changing who can connect")
     with audit.timed_action(
         user=_claims.subject,
@@ -167,7 +167,7 @@ async def set_bias_tee(
     """Antenna power (bias tee) at the next start: DC on the antenna connector for an LNA or active antenna."""
     listener = _require_listener()
     info = await asyncio.to_thread(listener.dongle_info) if req.bias_tee else None
-    if listener.running:
+    if listener.busy:
         raise HTTPException(409, "Stop the server before changing antenna power")
     if info is not None and not info["bias_tee_capable"]:
         raise HTTPException(422, "Antenna power is not available: %s" % info["reason"])

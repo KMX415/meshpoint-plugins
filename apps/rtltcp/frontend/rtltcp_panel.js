@@ -151,9 +151,16 @@
                 if (!res.ok) return;
                 const body = await res.json();
                 if (!body.running) return;
+                // A restart (even one done from another browser between our polls) starts a new
+                // sequence under a new session id. Reset so we ask from 0 and never stall waiting
+                // for the new session to climb past the old session's last sequence number.
+                if (body.session != null && body.session !== this._iqSession) {
+                    this._iqSession = body.session;
+                    this._iqSeq = 0;
+                    return;                                 // next poll fetches the new session from 0
+                }
                 const rows = body.rows || [];
                 if (rows.length) {
-                    // After a restart the sequence starts again; never skip the new rows.
                     if (rows[rows.length - 1].seq < (this._iqSeq || 0)) this._iqSeq = 0;
                     wf.feed(rows);
                     this._iqSeq = rows[rows.length - 1].seq;
@@ -248,9 +255,11 @@
             if (wf && wasRunning && !status.running) {
                 wf.clear('Server stopped.');
                 this._iqSeq = 0;
+                this._iqSession = null;
             } else if (wf && !wasRunning && status.running) {
                 wf.clear('Waiting for data...');
                 this._iqSeq = 0;
+                this._iqSession = null;
             }
             const busyOwner = status.dongle_owner && status.dongle_owner !== 'rtltcp' ? status.dongle_owner : null;
             const dot = this._root.querySelector('[data-rt-dot]');
@@ -263,6 +272,10 @@
                 text = `serving on ${status.address}:${status.port} -- ${BIND_LABELS[status.bind] || status.bind}`;
                 if (status.tuned_hz) text += ` -- tuned ${(status.tuned_hz / 1e6).toFixed(4)} MHz`;
                 if (status.bias_tee_active) text += ' -- antenna power ON';
+                // Distinguish the configured setting from what a client last asked for.
+                if (status.bias_tee_client_request != null) {
+                    text += ` -- client requested antenna power ${status.bias_tee_client_request ? 'ON' : 'OFF'}`;
+                }
             }
             else if (busyOwner) text = `busy -- the dongle is in use by ${OWNER_LABELS[busyOwner] || busyOwner}`;
             else if (status.last_error) text = `stopped -- ${status.last_error}`;
@@ -307,10 +320,21 @@
                     : 'Put DC power on the antenna connector (bias tee) for an LNA or active antenna. Applied at start; switched off at every stop.';
 
             const warning = this._root.querySelector('[data-rt-warning]');
+            const warnings = [];
             if (status.bind === 'all') {
+                // A client can switch antenna power only when the dongle is capable and it is enabled here.
+                warnings.push('Open to the local network: anyone who can reach this device can listen and retune' +
+                    (capable && status.bias_tee ? ', and switch on antenna power' : '') +
+                    '. The SDR Server has no password and no encryption.');
+            }
+            // Antenna power may still be on: show the backend's note so the operator knows to check.
+            const note = status.bias_tee_note || '';
+            if (note.includes('may still be on') || note.indexOf('could not switch antenna power off') === 0) {
+                warnings.push(`Antenna power: ${note}. Check the antenna connector before attaching equipment.`);
+            }
+            if (warnings.length) {
                 warning.style.display = '';
-                warning.textContent = 'Open to the local network: anyone who can reach this device can listen and retune' +
-                    (capable ? ', and switch on antenna power' : '') + '. The SDR Server has no password and no encryption.';
+                warning.textContent = warnings.join(' ');
             } else {
                 warning.style.display = 'none';
             }
